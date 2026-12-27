@@ -125,6 +125,30 @@ player({fen:DONE, go:'Show the solution', steps:[
   {reset:1, mv:'g8b3', say:'The only first move that works.'},
   {mv:'d6d5', say:'One reply.'}, {mv:'b3b4', say:'Checkmate.', lines:[['b4', 'c5', BLUE]]},
   {reset:1, pre:'g8b3', mv:'f6f5', say:'The other reply.'}, {mv:'b3b5', say:'Checkmate.', lines:[['b5', 'c5', BLUE]]}]}, $('demo'), $('demoplay'), $('demosay'), $('demo').closest('.pane'));
+// My problems from the World Chess Composition Tournament. Places are from the published awards.
+const MINE = [
+  {tab:'2008', place:'2nd place, mates in three', who:'8th tournament, with Arieh Grinblat', text:'Two black rooks can take the same pawn. White answers each on the same square, but with a different piece.',
+    fen:'8/1KNB4/Q1p2B1b/2pP2rn/1p1rkP1N/1P1pP3/5P2/8', steps:[
+    {reset:1, mv:'c7e6', say:'The only first move that works.'}, {mv:'d4d5', say:'One rook takes the pawn.'}, {mv:'a6c6', say:'So the queen takes here.'}, {mv:'h6f8', say:'Black guards one mate.'}, {mv:'e6g5', say:'There is another. Checkmate.', lines:[['c6', 'e4', BLUE]]},
+    {reset:1, pre:'c7e6', mv:'g5d5', say:'Now the other rook takes it.'}, {mv:'d7c6', say:'This time the bishop takes.'}, {mv:'h6f8', say:'Black guards again.'}, {mv:'e6g5', say:'Checkmate.'}]},
+  {tab:'2013', place:'Shared 3rd place, mates in three', who:'9th tournament, with Arieh Grinblat', text:'White starts with a quiet bishop move. Then each black reply gets a finish of its own.',
+    fen:'BB2RR1K/3p4/3p2p1/3PP3/1p1nk3/p2pP2P/1n2NppP/1Q3br1', steps:[
+    {reset:1, mv:'b8a7', say:'Quiet, and the only first move that works.'}, {mv:'d4e6', say:'One reply.'}, {mv:'e2g3', say:'Check.'}, {mv:'e4e5', say:'The king runs.'}, {mv:'a7d4', say:'Checkmate, by the bishop.'},
+    {reset:1, pre:'b8a7', mv:'d4f5', say:'Another reply.'}, {mv:'e5d6', say:'Check from the rook behind.'}, {mv:'e4f3', say:'The king runs.'}, {mv:'e2d4', say:'Checkmate, by the knight.'},
+    {reset:1, pre:'b8a7', mv:'e4e3', say:'The king takes a pawn.'}, {mv:'e5d6', say:'Check again.'}, {mv:'e3d2', say:'The king runs.'}, {mv:'b1c1', say:'Checkmate, by the queen.'}]},
+  {tab:'2017', place:'Shared 8th place, longer mates', who:'10th tournament, with Arieh Grinblat', text:'One white knight steps aside to uncover a check, then gives one itself. Then the other knight does the same, and it’s mate.',
+    fen:'3RR3/1p3Np1/4Pkp1/1K1P2pP/2p3p1/6nr/2NP1bP1/1B4nr', steps:[
+    {reset:1, mv:'e8f8', say:'The only first move that works.'}, {mv:'g3e2', say:'One reply.'}, {mv:'f7h8', say:'The rook gives check.'}, {mv:'f6e5', say:'The king runs.'}, {mv:'h8g6', say:'Now the knight gives check.'}, {mv:'e5e4', say:'The king runs again.'}, {mv:'c2e3', say:'The bishop gives check.'}, {mv:'e4d4', say:'One more step.'}, {mv:'e3f5', say:'Checkmate.'},
+    {reset:1, pre:'e8f8', mv:'g1e2', say:'The other knight goes there.'}, {mv:'f7h6', say:'Check, and a different way round.'}, {mv:'f6e5', say:'The king runs.'}, {mv:'h6g4', say:'Check.'}, {mv:'e5e4', say:'The king runs again.'}, {mv:'c2e1', say:'Check from the bishop.'}, {mv:'e4d4', say:'One more step.'}, {mv:'e1f3', say:'Checkmate.'}]}
+];
+$('mpick').innerHTML = MINE.map((m, i) => `<a class="step" href="#chess/mine/${i + 1}">${m.tab}</a>`).join('');
+document.addEventListener('pane', e => {
+  if (e.detail.view !== 'chess' || e.detail.tab !== 'mine') return;
+  const n = Math.min(MINE.length, Math.max(1, +e.detail.n || 1)) - 1, m = MINE[n];
+  $('mplace').textContent = m.place; $('mwho').textContent = m.who; $('mtext').textContent = m.text; $('msay').textContent = '';
+  [...$('mpick').children].forEach((a, i) => i === n ? a.setAttribute('aria-current', 'step') : a.removeAttribute('aria-current'));
+  player({...m, go:'Play the solution', steps:m.steps.map(s => ({...s}))}, $('mboard'), $('mplay'), $('msay'), $('mboard').closest('.pane'));
+});
 document.addEventListener('pane', e => {
   if (e.detail.view !== 'chess' || e.detail.tab !== 'tools') return;
   const n = Math.min(TOOLS.length, Math.max(1, +e.detail.n || 1)) - 1, set = (a, href, t) => { a.setAttribute('href', href); a.textContent = t; };

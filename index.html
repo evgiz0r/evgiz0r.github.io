@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Evgeni Bourd’s workshop</title>
-<meta name="claude:search" content="A personal page drawn as a workshop you can click around, for Evgeni Bourd, a software engineer and architect who builds and manages AI systems. Benches: an engineering workflow chart for chip design software (language, reader, solver, runner, coverage, traces, failures); a Geometry Dash solver and workbench; a workbench of tools that help an AI compose chess problems with a person; and 3D-printed mazes, a marble calculator and a gear coaster. Yellow illustrated room. Also called a portfolio, branding page or personal site.">
+<meta name="claude:search" content="A personal page drawn as a workshop you can click around, for Evgeni Bourd, a software engineer and architect who builds and manages AI systems. Benches: an engineering chart of managing and building a system, from goal and architecture to runs, results and decisions; a Geometry Dash solver and workbench; a workbench of tools that help an AI compose chess problems with a person; and 3D-printed mazes, a marble calculator and a gear coaster. Yellow illustrated room. Also called a portfolio, branding page or personal site.">
 <meta name="description" content="Evgeni Bourd builds and manages AI systems that do things. A software engineer and architect’s workshop: come in and try what’s on the benches."><meta property="og:title" content="Evgeni Bourd: building and managing AI systems"><meta property="og:description" content="A software engineer and architect’s workshop. Come in and try what’s on the benches.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffc62e'/%3E%3Cpath d='M5 18h22v4H5zM8 22h3v6H8zM21 22h3v6h-3z' fill='%232a1b3d'/%3E%3Cpath d='M8 18l5-9 5 9z' fill='%232b50e0'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600&family=Gabarito:wght@600;700&display=swap">
@@ -101,15 +101,12 @@
 <section class="view eng" id="engineering" aria-label="Engineering">
   <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Engineering</h2></div>
   <div class="pane work" data-pane="what">
-    <div class="top"><h3>Software for designing chips</h3><p>By day I work in EDA, the software that chips are designed and tested with. I architect and build whole workflows, where each tool feeds the next, and I lead a software team. This is the shape of one.</p></div>
-    <ol id="flow">
-      <li data-s="0"><b>Language</b><p>What to test, written as rules.</p><pre id="f-code"></pre></li>
-      <li data-s="1"><b>Reader</b><p>A tool that understands it.</p><pre id="f-tree"></pre><strong id="f-reads"></strong></li>
-      <li data-s="2"><b>Solver</b><p>A tool that finds valid tests.</p><div class="dots" id="f-tests" aria-hidden="true"></div><strong id="f-solves"></strong></li>
-      <li data-s="3"><b>Runner</b><p>A tool that runs them.</p><div class="dots" id="f-runs" aria-hidden="true"></div><strong id="f-count"></strong></li>
-      <li data-s="4" class="got"><div><b>Coverage</b><div class="dots" id="f-cover" aria-hidden="true"></div><strong id="f-covers"></strong></div><div><b>Traces</b><svg id="f-wave" viewBox="0 0 110 36" preserveAspectRatio="none" aria-hidden="true"></svg><strong id="f-traces"></strong></div><div><b>Failures</b><strong id="f-fails"></strong></div></li>
-    </ol>
-    <div class="bar"><button type="button" class="main" id="flowrun">Run it again</button><p class="small">A made-up example with a planted bug. Nothing here is from work.</p></div>
+    <div class="top"><h3>From a goal to a system that runs, and back</h3><p>By day I work in EDA, the software that chips are designed and tested with. I architect systems and lead a software team, so I look after both halves of this.</p></div>
+    <div id="flow">
+      <section class="lane"><h4>Managing</h4><ol><li><button type="button"><b>Goal</b><span>What to improve</span></button></li><li><button type="button"><b>Architecture</b><span>How the parts fit</span></button></li><li><button type="button"><b>Team and AI</b><span>Who builds what</span></button></li><li class="last"><button type="button"><b>Decisions</b><span>What to do next</span></button></li></ol></section>
+      <section class="lane"><h4>Engineering</h4><ol start="4"><li><button type="button"><b>Language</b><span>Says what to test</span></button></li><li><button type="button"><b>Engine</b><span>Does the work</span></button></li><li><button type="button"><b>Runs</b><span>The engine at work</span></button></li><li><button type="button"><b>Results</b><span>Coverage, traces, failures</span></button></li></ol></section>
+    </div>
+    <p class="say" id="flowsay"></p>
   </div>
 </section>
 <section class="view gd" id="geometry-dash" aria-label="Geometry Dash">
@@ -139,10 +136,10 @@
   </div>
 </section>
 <section class="view chess" id="chess" aria-label="Chess problems">
-  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Chess problems</h2><div class="seg tabs" role="group" aria-label="Chess problems"><button type="button" data-tab="what" aria-pressed="true">What is this?</button><button type="button" data-tab="tools" aria-pressed="false">The tools</button><button type="button" data-tab="numbers" aria-pressed="false">Numbers</button></div></div>
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Chess problems</h2><div class="seg tabs" role="group" aria-label="Chess problems"><button type="button" data-tab="what" aria-pressed="true">What is this?</button><button type="button" data-tab="tools" aria-pressed="false">The tools</button><button type="button" data-tab="mine" aria-pressed="false">My problems</button><button type="button" data-tab="numbers" aria-pressed="false">Numbers</button></div></div>
   <div class="pane open" data-pane="what">
     <div class="pic"><div class="board"><svg id="demo" viewBox="0 0 360 360" role="img" aria-label="A small chess problem"></svg></div></div>
-    <div class="ctl"><h3>A workbench for inventing chess puzzles</h3><p>In a chess problem, White forces checkmate in two moves, and only one first move may work. Someone has to invent it. That’s called composing, and I’m an International Master at it.</p><p>An AI knows chess, but it misreads the board, calls broken puzzles correct and can’t tell a good one from a dull one. So I made a workbench for it: tools for those gaps, and the knowledge written down. With it, an AI can solve, check, suggest and work alongside a composer.</p>
+    <div class="ctl"><h3>A workbench for inventing chess puzzles</h3><p class="im">I’m an International Master of chess composition.</p><p>In a chess problem, White forces checkmate in two moves, and only one first move may work. Someone has to invent it. That’s called composing.</p><p>An AI knows chess, but it misreads the board, calls broken puzzles correct and can’t tell a good one from a dull one. So I made a workbench for it: tools for those gaps, and the knowledge written down. With it, an AI can solve, check, suggest and work alongside a composer.</p>
       <p class="say" id="demosay" role="status"></p>
       <div class="bar"><a class="go" href="#chess/tools">Try the tools</a><button type="button" id="demoplay"></button></div></div>
   </div>
@@ -150,6 +147,14 @@
     <ol id="film" aria-label="The tools"></ol>
     <ol id="chart"></ol>
     <a class="step" id="prev"></a><a class="step go" id="next"></a>
+  </div>
+  <div class="pane open" data-pane="mine" hidden>
+    <div class="pic"><div class="board"><svg id="mboard" viewBox="0 0 360 360" role="img" aria-label="Chess board with one of my problems"></svg></div></div>
+    <div class="ctl"><p>From the World Chess Composition Tournament, where national teams compete. I composed for Israel.</p>
+      <div class="seg" id="mpick" role="group" aria-label="Choose a problem"></div>
+      <h3 id="mplace"></h3><p id="mwho"></p><p id="mtext"></p>
+      <p class="say" id="msay" role="status"></p>
+      <div class="bar"><button type="button" class="main" id="mplay"></button></div></div>
   </div>
   <div class="pane numbers" data-pane="numbers" hidden>
     <div><p>The search tries every way of adding pieces, and that grows fast. Times are for one processor core at 40,000 positions a second, my search’s best speed.</p>
