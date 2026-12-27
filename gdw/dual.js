@@ -1,0 +1,139 @@
+// Dual mode: two players, one button. Used by lib/physics.js's step() whenever a level has dual
+// portals (286 on, 287 off); a level without them never comes here.
+//
+// What GD 2.2 does (iArtie/GD-2.2081-Decompiled, GJBaseGameLayer: toggleDualMode, playerWillSwitchMode,
+// flipGravity, the DualPortal / SoloPortal cases of collisionCheckObjects; PlayerObject::copyAttributes):
+// - the dual portal spawns player 2 as a copy of player 1 (position, mode, size, speed, y speed) with
+//   gravity flipped (spawnFromPlayer -> flipGravity, which halves y speed);
+// - both players get the same input and the same x; triggers fire once; either one dying is a death;
+// - mode and size portals switch ONLY the player that touches them (switchToFlyMode(player, ...));
+//   a player switching into the mode the other one is in gets the other's gravity flipped
+//   (playerWillSwitchMode: ship, cube, ball, UFO, robot, spider, swing -- the decompile lists no wave
+//   case; UNCHECKED whether that is real or a decompiler gap);
+// - a gravity flip from a portal, a blue or green orb, a gravity dash orb or a blue pad goes through
+//   GJBaseGameLayer::flipGravity: while both players are in the same mode the other one is flipped the
+//   opposite way, so they stay mirrored. Ball taps, swing flips and spider teleports flip only their own
+//   player (PlayerObject::flipGravity);
+// - two balls BOUNCE off each other (checkRepellPlayer): both balls with the same gravity, one on a surface, the other in the air and its
+//   middle less than half the two boxes + 5 away: the one in the air is turned round and leaves at speed 2 (repel() below; seen in GD in
+//   Hexagon Force, 2026-12-24, ticks 12791 and 12868; not in a two-player level; GDLM_BALLBOUNCE=0 = off);
+// - the solo portal ends dual; the player that touched it is the one that goes on (player 1 copies
+//   player 2's attributes when player 2 touched it);
+// - in dual every mode has a floor and a roof (checkCollisions treats dual like a flying mode). Its height
+//   (updateDualGround) is not in the decompile: the larger of the two players' mode bands, cube and robot
+//   300 like the ship. MEASURED for the cube: the user's GDLM 63 run (2026-11-24_02-13-32.mkv, 88.0 s) shows
+//   9.9 blocks floor to roof (+-2%); ball/spider/mixed-mode heights are still the assumption. Its centre is the DUAL PORTAL for the whole dual part: processCameraObject
+//   hands GD's ground code the dual portal (m_lastActivatedPortal2) instead of a mode portal touched in dual.
+//   (Re-centring on one player's ship portal opened a gap above Hexagon Force's corridor: the solve flew over
+//   its spike ceiling at block 432 and died at 499.)
+// Player 1's fields stay at the top of the state (so every tool that reads s.y still works); player 2's
+// own fields live in s.p2, a fresh object every tick (states share it safely, as clone() is shallow).
+(function (GD) {
+  "use strict";
+  // fields both players share: one x, one clock, one set of triggers, one run
+  const SHARED = ["tick", "x", "sp", "fired", "tp", "off", "offDone", "tnext", "stopped", "lockAt", "nfire", "pend", "tgt", "paused", "psum", "fol", "dead", "done", "why", "killer", "dualBand", "dualY", "dualPY", "dualFree", "noCtl2", "p2"];
+  // the shared fields player 2's step may change (triggers it fires), copied back to player 1
+  const BACK = ["sp", "fired", "tp", "off", "offDone", "tnext", "stopped", "lockAt", "nfire", "pend", "tgt", "paused", "psum", "fol", "noCtl2"];
+  const isShared = {}; for (const k of SHARED) isShared[k] = 1;
+  // player 2 keeps player 1's object shape (shared fields there but undefined), so stepOne sees one hidden class for
+  // both players: built key by key it was a second shape every tick (PERF.md "One state shape")
+  const own = (api, s) => { const o = api.clone(s); for (let i = 0; i < SHARED.length; i++) o[SHARED[i]] = undefined; return o; };
+  // a player switching into the other's mode takes the opposite gravity (no wave case in the decompile)
+  const MIRROR_MODES = { ship: 1, cube: 1, ball: 1, ufo: 1, robot: 1, spider: 1, swing: 1 };
+  // a cube's or ball's band in dual is 9 blocks high, not 10 / 8 (all 7 such stretches of the community plays in GD, 2026-12-25: the camera rests
+  // at 135 over the floor and the players turn at 270 less their half size; Mirage 151267978's balls passed the roof we had at 240). A robot: no
+  // play yet. GDLM_DUAL270=0 = 300 / 240
+  const bandOf = (api, m) => api.DUAL270 && (m === "cube" || m === "ball") ? 270 : api.BAND[m] || 300;
+
+  function setBand(api, s, y) {
+    // a dual portal in free mode (key 111) sets no band: a player falls on past where its floor would be (Treasure 116662608 in GD, tick 486). GDLM_DUALFREE=0 = a band
+    if (s.dualFree) { s.floorY = 0; s.ceilY = Infinity; s.split = false; if (s.p2) { s.p2.floorY = 0; s.p2.ceilY = Infinity; } return; }
+    const H = Math.max(bandOf(api, s.mode), s.p2 ? bandOf(api, s.p2.mode) : 0);
+    const f = Math.max(0, Math.floor((y - H / 2) / 30) * 30);
+    // GDLM_ROOMS (knowledge/levels/glungus_rooms.md #11): player 1 teleported out of the dual band (a 3022 moves player 1
+    // only: GLUNGUS's hockey room leaves player 2 in a corridor as the goalie) keeps no band of its own, player 2 keeps the band
+    if (api.ROOMS && s.p2 && (s.y < f - 60 || s.y > f + H + 60)) { s.floorY = 0; s.ceilY = Infinity; s.split = true; }
+    else { s.floorY = f; s.ceilY = f + H; s.split = false; }
+    if (s.p2) { s.p2.floorY = f; s.p2.ceilY = f + H; }
+  }
+
+  // what the player that just stepped (a) does to the other one (b)
+  function cross(api, a, b) {
+    if (a.lflip && b.mode === a.mode && b.grav === a.grav) api.flip(b);
+    if (a.modeIn && MIRROR_MODES[a.mode] && b.mode === a.mode && b.grav === a.grav) api.flip(a);
+  }
+
+  // two balls that meet bounce off each other: with the same gravity, one on a surface and the other in the air closer than their two
+  // radii + 5, the one in the air is turned round and leaves at speed 2 (GD's checkRepellPlayer; Hexagon Force ticks 12791 and 12868 in
+  // GD, 2026-12-25: 22.95 and 21.97 apart, limit 23 for two mini balls). GDLM_BALLBOUNCE=0 = they pass through each other
+  function repel(api, a, b) {
+    if (a.mode !== "ball" || b.mode !== "ball" || a.grav !== b.grav || a.dead || b.dead || !a.grounded === !b.grounded) return;
+    if (Math.abs(a.y - b.y) >= 15 * ((a.mini ? 0.6 : 1) + (b.mini ? 0.6 : 1)) + 5) return;
+    const air = a.grounded ? b : a;
+    api.flip(air); air.vy = -2 * air.grav;
+  }
+
+  function dualStep(w, s, inp, stepOne, api) {
+    if (s.dead || s.done) return s;
+    const x0 = s.x, t0 = s.tick, p2 = s.p2;
+    s.p2 = null; s.lflip = s.modeIn = false; s.dualReq = 0;
+    stepOne(w, s, inp);
+    if (p2 && s.modeIn && !api.BAND[s.mode]) s.dualPY = s.portalY;
+    let q = null;
+    if (p2) {
+      q = api.clone(p2);   // every shared field is overwritten next line
+      for (let i = 0; i < SHARED.length; i++) { const k = SHARED[i]; q[k] = s[k]; }
+      if (api.CTL2) q.noCtl = !!s.noCtl2;   // its own lock (options trigger, key 199)
+      q.x = x0; q.tick = t0; q.dead = false; q.done = false; q.why = ""; q.killer = null;
+      q.lflip = q.modeIn = false; q.dualReq = 0;
+      cross(api, s, q);
+      stepOne(w, q, inp);
+      for (let i = 0; i < BACK.length; i++) { const k = BACK[i]; s[k] = q[k]; }
+      if (q.dead && !s.dead) { s.dead = true; s.why = "player 2: " + q.why; s.killer = q.killer; }
+      if (q.done) s.done = s.done || !s.dead;
+      cross(api, q, s);
+      if (q.modeIn && !api.BAND[q.mode]) s.dualPY = q.portalY;
+    }
+    // dual portals touched this tick
+    if (!p2 && s.dualReq === 1) {
+      const c = own(api, s);
+      if (api.CTL2) { c.noCtl = !!s.noCtl2; c.noCtlWas = c.noCtl; }
+      if (api.ROOMS) c.noCtl = false;   // player 2's controls are its own (GLUNGUS's hockey: player 1 locked, player 2 steered)
+      api.flip(c);
+      // player 2 starts at player 1's whole speed turned round, not at the half a gravity flip leaves (Hexagon Force tick 12687, Blast
+      // Processing 11819, Deadlocked 17095 in GD, probe plays 2026-12-25: -5.084 / +5.084 ...). GDLM_DUALVY=0 = half
+      if (api.DUALVY) c.vy = -s.vy;
+      s.p2 = c; s.dualBand = true; s.dualY = s.portalY; s.dualPY = undefined; setBand(api, s, s.dualY);
+      return s;
+    }
+    if (p2 && (s.dualReq === -1 || (q && q.dualReq === -1))) {
+      const by2 = !(s.dualReq === -1);
+      if (by2) { const keep = own(api, q); for (const k in keep) if (!isShared[k] && !(api.CTL2 && k === "noCtl")) s[k] = keep[k]; }
+      s.p2 = null; s.dualBand = false; s.dualY = undefined; s.dualFree = false;
+      // the band after a solo portal centres on the LAST mode portal either player touched in the dual (GD's one
+      // m_lastActivatedPortal), not the survivor's own: GDLM 79's "wave + cube" station, Evgeni's run 2026-11-28 --
+      // player 2's cube portal at y 255 put the solo wave's floor at y 90, 3 rows up off the ground (PHYSICS.md "Dual")
+      const by = by2 ? q : s, py = s.dualPY != null ? s.dualPY : by.portalY != null ? by.portalY : by.soloY; s.dualPY = undefined;
+      // ... and that portal is now the survivor's last portal: a same-mode portal at another height re-bands it (the lab's
+      // ship after "ship + cube" fell back to the ground at the next station's ship portal, y 75, in GD's hands-off run)
+      s.portalY = py;
+      if (api.BAND[s.mode]) { const H = api.BAND[s.mode]; s.floorY = Math.max(0, Math.floor((py - H / 2) / 30) * 30); s.ceilY = s.floorY + H; }
+      return s;
+    }
+    if (q && api.BALLBOUNCE && !(w.base || w).twoPlayer) repel(api, s, q);
+    if (q) {
+      s.p2 = q;   // q is this tick's own fresh copy: no second copy (its shared fields are stale and never read from p2)
+      q.p2 = null;
+      // a mode portal in dual changes the band's height (its mode), centred on the dual portal still
+      setBand(api, s, s.dualY);
+    }
+    return s;
+  }
+
+  // player 2's part of a solver's state key
+  function dualKey(p, slopeKey) {
+    return p ? [Math.round(p.y), Math.round(p.vy * 2), p.grav, p.mode, p.mini ? 1 : 0, p.grounded ? 1 : 0, p.ring ? 1 : 0, p.dashing ? 1 : 0, p.swingPend ? 1 : 0, p.lb > 0 ? p.lb : 0, p.hDead ? 1 : 0, slopeKey && p.slT ? Math.min(p.slT, 24) : 0].join(",") : "";   // lb: the landing buffer (physics fee98db)
+  }
+
+  Object.assign(GD, { dualStep, dualKey, dualBandOf: bandOf });
+})(typeof module !== "undefined" ? module.exports : (window.GD = window.GD || {}));

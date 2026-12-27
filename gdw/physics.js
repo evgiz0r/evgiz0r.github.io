@@ -1,0 +1,5104 @@
+// Cube physics and a solver that finds the clicks that beat a level.
+//
+// Numbers and rules come from decompilations of GD 2.2's own physics (sources in CLAUDE.md),
+// checked against the user's recordings where noted there. GD runs 240 physics steps a second;
+// velocities are in units per 1/60 s "frame". Per step: x moves dt = 0.25 frames, y moves
+// dts = 0.225 frames (GD's 0.9 slow factor on vertical motion).
+(function (GD) {
+  "use strict";
+  const O = (typeof module !== "undefined" && typeof require !== "undefined") ? require("./objects.js") : GD;
+  // dual mode (two players, one button) lives in lib/dual.js; the browser loads it as GD.dualStep
+  const D = (typeof module !== "undefined" && typeof require !== "undefined") ? require("./dual.js") : GD;
+  // (2026-11-24 morning to evening the sim kept a released air press until landing -- wrong, see below and PHYSICS.md.)
+  // The cube on landing, GD's rule (2026-11-24, replacing the long buffer): m_jumpBuffered is a LEVEL -- set by pushButton, cleared by
+  // releaseButton -- and the cube's jump gate reads it twice a tick, so a press still down on the tick BEFORE the landing
+  // tick jumps (one tick of grace) and a press released in the air does nothing (gdsolver's step.hpp, from GD's
+  // disassembly; seen in the user's GDLM 67 run, 18-58-15.mkv: three released presses 14-44 ticks before a landing, the
+  // cube sat on the ground every time). GDLM_LANDBUF=old: the long buffer (falling until landing, rising 40 ticks);
+  // =<ticks>: a countdown, for measuring. PHYSICS.md "Landing buffer".
+  const LB_ENV = typeof process !== "undefined" && process.env ? process.env.GDLM_LANDBUF : undefined;
+  const LB_GD = LB_ENV == null || LB_ENV === "" || LB_ENV === "gd";
+  const LANDBUF = LB_GD ? 0 : LB_ENV === "old" ? Infinity : +LB_ENV;
+  const LANDRISE = LANDBUF === Infinity ? 40 : LANDBUF;
+  // A cube that LANDED ON THE GROUND last tick jumps no sooner than the tick after (GD: land t164, the held re-jump at t165
+  // -- gdsolver's rig, a press at t60 held: jump t61, land t164, jump t165; the user's held bounce on GDLM 67, 18-58-15.mkv
+  // 244.2 s: a hop every 104-105 ticks, the sim's was 103). Ground plane only: on blocks it broke an official attempt
+  // line. GDLM_LANDWAIT=0 turns it off, =all applies it to every landing (measuring). PHYSICS.md "Landing buffer".
+  const LW_ENV = typeof process !== "undefined" && process.env ? process.env.GDLM_LANDWAIT : undefined;
+  const EXP_LW = LW_ENV === "0" ? "" : LW_ENV === "all" ? "all" : "ground";
+
+  // index: 0 = 0.5x, 1 = 1x, 2 = 2x, 3 = 3x, 4 = 4x. x = units per frame.
+  const SPEEDS = [
+    { name: "0.5x", x: 0.7 * 5.980002, yStart: 10.620032, g: 0.940199 },
+    { name: "1x", x: 0.9 * 5.77000189, yStart: 11.1800318, g: 0.958199024 },
+    { name: "2x", x: 1.1 * 5.870002, yStart: 11.420032, g: 0.957199 },
+    { name: "3x", x: 1.3 * 6.000002, yStart: 11.230032, g: 0.961199 },
+    { name: "4x", x: 1.6 * 6.000002, yStart: 11.230032, g: 0.961199 },
+  ];
+  const KA4 = { 0: 1, 1: 0, 2: 2, 3: 3, 4: 4 }; // level header start speed -> SPEEDS index
+  // GD 2.2's jump snap (PlayerObject::checkSnapJumpToObject; PHYSICS.md "Jump snap"): a cube landing on a block a standard
+  // jump from the solid block it took off from (side: dx, +30 up; far: dx, -30; near: dx, +60, gravity-relative) has its x
+  // moved toward the new block's x plus the take-off offset, at most max (1, or 2 at 2x / 3x). Per SPEEDS index; side is 90
+  // for a mini player at 1x-3x. Checked step by step on 21 main levels in the user's GD 2.2091 (probe mod, 2026-11-26).
+  // a plain copy of the GDLM_* environment, not process.env itself: every process.env read goes through node's getenv
+  // interceptor (~0.3-1 us), and step() reads it ~40 times a tick -- 30-40% of a stepgen piece's physics time (PERF.md
+  // "process.env in the tick", 2026-12-15). Taken again by every makeWorld, run and solve, so a tool or test that sets an env
+  // switch before building / running a world still sees it.
+  const envSnap = () => { const o = {}; if (typeof process !== "undefined" && process.env) for (const k of Object.keys(process.env)) if (k.charCodeAt(0) === 71 && k.startsWith("GDLM_")) o[k] = process.env[k]; return o; };
+  let ENV = envSnap(), envAt = 0;
+  // run() takes it again at most every 50 ms (a stepgen piece makes ~2400 runs: 114 us each snapshot otherwise)
+  const envFresh = () => { const t = Date.now(); if (t - envAt > 50) { ENV = envSnap(); envAt = t; } };
+  const SNAP_ON = ENV.GDLM_SNAP !== "0";
+  // the cube's foot margin on a block top (gdsolver's port of collidedWithObjectInternal: 10, flying modes 6): it lands when
+  // its feet before OR after this tick's move are at most LAND below the top. Was a flat 15 on the feet after the move,
+  // which put Stereo Madness's cube on a slab 14.6 above its feet where the game kills it. GDLM_LAND=0 = the old rule
+  const LAND = ENV.GDLM_LAND === "0" ? 0 : +(ENV.GDLM_LAND || 10);
+  // GD keeps the position as a 32-bit float; GDLM_F32X=0 = the old double x
+  const F32X = ENV.GDLM_F32X !== "0";
+  const LJ_OLD = ENV.GDLM_LANDJUMP === "old";
+  // MEASURED 2026-12-12 (GDLM 114 slope lab, stations 5 / 6; Clubstep's GD death at 10.4 s): a release on the tick the cube
+  // lands does NOT jump, on flat ground or a slope -- the old grace ("down on the tick before still jumps") is off; =1 = the old rule
+  const LB_GRACE = ENV.GDLM_LBGRACE === "1";
+  // MEASURED 2026-12-12 (GDLM 114 slope lab stations 1 / 2, TowerOfSkill's and The Journey's GD runs): a cube jumping while it
+  // stands on a rising slope leaves faster than yStart: +0.741 on 45 deg, +0.400 on the 2:1 slope at 1x; at 0.5x a
+  // quarter of the launch like the rest (HALFJUMP below). GDLM_SLOPEJUMP=0 = off
+  const SPIDER_RED = +(ENV.GDLM_SPIDERRED || 1.34);
+  const SLOPE_JUMP = ENV.GDLM_SLOPEJUMP !== "0";
+  const MINI_SLOPE_JUMP = ENV.GDLM_MINISLOPEJUMP !== "0";
+  const SLOPE_JUMP_RIDE = ENV.GDLM_SLOPEJUMPRIDE !== "0";
+  // a cube landing where two rising slopes meet stands on the higher of their two lines (the next one's drawn on before its foot) and jumps by
+  // that slope (The Journey 114044570 in GD, 2026-12-25, ticks 9328-9329: 80.178, then 10.833). GDLM_TWOSLOPES=0 = by the first one met
+  const TWOSLOPES = ENV.GDLM_TWOSLOPES !== "0";
+  // two blocks landed on at once: when the jump snap of the first moves him clear of the other, that other one is neither compared nor remembered
+  // for the next snap (3325797 in GD, 2026-12-25, ticks 15331 and 15444: a unit too far on without it). GDLM_SNAPOFF=0 = both are
+  const SNAPOFF = ENV.GDLM_SNAPOFF !== "0";
+  // at 0.5x a full-size cube's jump off a slope takes the quarter of the launch too: +0.597 on 45 degrees (25886024 in GD, 2026-12-25, tick
+  // 10150: 11.217); the +0.21 read off The Journey was a slope piece scaled down to a third of that rise. GDLM_HALFJUMP=0 = that sample for all
+  // GDLM_ROBOTDOWN=0 = a robot turned upright under a falling ceiling slope is let through its line (28794068 in GD, 2026-12-25, ticks 6493-6498)
+  const ROBOTDOWN = ENV.GDLM_ROBOTDOWN !== "0", HALFJUMP = ENV.GDLM_HALFJUMP !== "0";
+  const SLOPE_JUMP_ADD = { "1x": { 1: 0.741, 0.5: 0.4 }, "0.5x": { 1: 0.21 } };
+  const CEIL_OLD = ENV.GDLM_CEILSLOPE === "old";   // a ship under a ceiling slope: the old corner rule (slopeBottom)
+  const RING_KEEP = ENV.GDLM_RING_KEEP === undefined ? 1 : +ENV.GDLM_RING_KEEP;   // orb flag ticks after a release (step())
+  // a turned hazard against the player's box turned by its spin (GD's two-way OBB test); GDLM_OBB_PLAYER=0 = unturned player
+  const OBB_PLAYER = ENV.GDLM_OBB_PLAYER !== "0";
+  const SNAP_PAT = [
+    { max: 1, near: 60, far: 120, side: 90 }, { max: 1, near: 90, far: 150, side: 120 },
+    { max: 2, near: 120, far: 195, side: 150 }, { max: 2, near: 135, far: 225, side: 180 }, { max: 1, near: 90, far: 150, side: 120 },
+  ];
+
+  const C = {
+    TPS: 240, DT: 0.25, DTS: 0.225, MAX_FALL: 15, PAD: 16,
+    SIZE: 30, INNER: 9, SNAP: 15, START_X: 0, SPEEDS,
+    // ship (gdp updateJump / gdsolver ship_params): fixed gravity, hold/release factors, limits
+    SHIP_G: 0.958199, SHIP_UP: 8, SHIP_DOWN: -6.4, FLY_SNAP: 6, CORRIDOR: 300,
+    SIMULATED_MODES: ["cube", "ship", "ball", "ufo", "wave", "robot", "spider", "swing"],
+    // the other modes, from gdsolver's measured model (MIT): UFO flap speed, robot hover ticks,
+    // wave contact box / kill box / band clamp, spider box
+    UFO_FLAP: 7, ROBOT_HOVER: 67, WAVE_HALF: 5, WAVE_KILL: 1.5, WAVE_FACE_KILL: 3, WAVE_CLAMP: 10, SPIDER_HALF: 13.5,
+  };
+  C.SPEED = SPEEDS[1].x * 60; // units/s at 1x (311.58), for display
+
+  // pieceWorld: the same world, for a loop that builds thousands of small ones (lib/planreplay.js): the environment is taken again
+  // at most every 50 ms, as run() does, not for each world
+  function pieceWorld(objects, header) { envFresh(); envHeld = true; try { return makeWorld(objects, header); } finally { envHeld = false; } }
+  let envHeld = false;
+  // "Passable" (key 134) on a solid: a player goes through it from the front and from below like the breakable 143, and stands on it from the
+  // side he falls to (SAMMAN's ball turns on the underside of a passable column at 3375). Before: no collision at all.
+  const PASSLAND = ENV.GDLM_PASSLAND !== "0";
+  function makeWorld(objects, header, fx) {
+    if (!envHeld) ENV = envSnap();
+    const items = [];
+    let maxX = 0, maxY = 0;
+    objects.forEach((o, i) => {
+      const d = O.objInfo(o.id);
+      maxX = Math.max(maxX, o.x); maxY = Math.max(maxY, o.y);
+      const hb = O.hitbox(o);
+      if (!hb || d.kind === "unknown" || d.kind === "decoration" || d.kind === "trigger") return;
+      // per-object editor flags: 121 "No Touch" (no collision at all), 134 "Passable" (a solid
+      // you go through). ASSUMED key numbers, from memory of the format.
+      const pr = o.props || {};
+      if (pr["121"] === "1" || (pr["134"] === "1" && d.kind === "solid" && !PASSLAND)) return;
+      // a saw's reach is its radius x max(scaleX, scaleY) (GJBaseGameLayer::playerCircleCollision, via gdsolver)
+      // every item gets the same fields in the same order (one hidden class: step() reads b.kind / b.x0 ... of a mixed list
+      // of items on every tick, and items of several shapes sent those reads through V8's slow generic lookups; PERF.md
+      // "One state shape"). Fields a later pass fills (dyn, reach, rots, secCheck, secLo, secHi, and where nearDyn moved it) start undefined.
+      const it = { i, o, d, kind: d.kind, q: O.quarter(o), r: sawR(o, d) * Math.max(...O.scaleOf(o)), oneway: !!d.oneway || (d.kind === "solid" && pr["134"] === "1"),
+        x0: hb.x0, x1: hb.x1, y0: hb.y0, y1: hb.y1, obb: hb.obb, rise: undefined, ceil: undefined, down: undefined, up: undefined,
+        groups: undefined, trap: undefined, coin: undefined, dyn: undefined, reach: undefined, rots: undefined, secCheck: undefined,
+        secLo: undefined, secHi: undefined, yc: 0, syLo: undefined, syHi: undefined, _mx: undefined, _my: undefined, _mv: undefined, mx: undefined, my: undefined, ty: undefined };
+      for (const k in hb) if (!(k in it)) it[k] = hb[k];
+      if (d.kind === "slope") {
+        // a turned slope is the slope whose square corner sits where the turn puts it: take the
+        // corner of the unturned, flipped slope (plain "/" has it bottom-right), turn it clockwise
+        // q quarters (BR -> BL -> TL -> TR), read the flips back. Half a turn = both flips. The
+        // hitbox (hb) is already turned, so a 2:1 slope turned a quarter rises 2 per 1 (UNCHECKED
+        // in the game for quarter turns; Dash's swing part has 1744 at 90)
+        let cx = o.flipX ? 0 : 1, cy = o.flipY ? 1 : 0;           // corner: x 1 = right, y 1 = top
+        for (let k = 0; k < it.q; k++) [cx, cy] = [cy === 0 ? 0 : 1, cx === 0 ? 1 : 0];
+        const fx = cx === 0, fy = cy === 1;
+        {
+          it.rise = (hb.y1 - hb.y0) / (hb.x1 - hb.x0);
+          if (fy) { it.ceil = true; it.down = fx ? -1 : 1; } // a ceiling slope: its underside goes down to the right (down 1) or up
+          else it.up = fx ? -1 : 1;
+        }
+      }
+      it.groups = groupsOf(o);
+      if (TRAP_COUNTS.has(objects.length) && TRAPS.has(o.id + "@" + o.x + "," + o.y + "#" + objects.length)) it.trap = true;   // see TRAPS (frames: matched before turning)
+      if (d.coin) it.coin = true;   // a secret coin (PHYSICS.md "Coins"): collected into s.coins by touch
+      items.push(it);
+    });
+    const trig = readTriggers(objects, fx);
+    markLive(trig, items, objects);
+    // objects a move or toggle reaches are tested where they are at the time (dynamic), not from the
+    // static columns
+    const moved = new Map();  // group -> how far a move can take it in x
+    // where each group's objects are (any object, decoration and triggers too: a rotate's centre
+    // is often an invisible one; a move-to-target's target too)
+    const byGroup = new Map();
+    for (const o of objects) for (const g of groupsOf(o)) { if (!byGroup.has(g)) byGroup.set(g, o); }
+    // a group's parent (key 274: the groups this object is the parent of) is its centre in GD, not its first object (GLUNGUS's
+    // saw ring, group 83 turned about 83: GD probe watch 2026-12-16 put the saw 5 units off the sim's until the parent was
+    // used). GDLM_GPARENT=old = the first object
+    if (ENV.GDLM_GPARENT !== "old") for (const o of objects) if (o.props && o.props["274"]) for (const g of String(o.props["274"]).split(".")) if (+g) byGroup.set(+g, o);
+    // a centre group with several objects and no parent is no centre: each object turns in place (37187779 in GD, 2026-12-25: 16 thorns in three
+    // groups turned about their own group; its ship dies on tick 18061 with this rule and flew on with the first object as the centre).
+    // GDLM_CENTREONE=0 = the first object
+    const many = new Set();
+    if (ENV.GDLM_CENTREONE !== "0") {
+      const seen = new Set(), parents = new Set();
+      for (const o of objects) { for (const g of groupsOf(o)) (seen.has(g) ? many : seen).add(g); if (o.props && o.props["274"]) for (const g of String(o.props["274"]).split(".")) parents.add(+g); }
+      for (const g of parents) many.delete(g);
+    }
+    for (const t of trig.list) if (t.kind === "move" || t.kind === "toggle" || t.kind === "ring" || t.kind === "icount" || t.kind === "rotate" || t.kind === "follow" || t.kind === "scale" || t.kind === "area" || t.kind === "pfollow" || t.kind === "afollow" || t.kind === "kfanim") {
+      const m = moved.get(t.group) || { dx: 0, rot: [] };
+      if (t.kind === "kfanim") m.dx += t.ext + 30;
+      if (t.kind === "move") {
+        // easing can overshoot; a lock follows the player anywhere; a target: as far as it is (x1.5) plus slack
+        const c = byGroup.get(t.tcenter || t.group), g = byGroup.get(t.target);
+        // a move to target on the y axis only (key 101 = 2: tools/followportal.js's portals that follow the player's row)
+        // never moves in x: it was 1e9, so every follow portal sat in every column's dynamic list and made any edit's
+        // influence (lib/incsolve.js) the whole level
+        m.dx += t.lockX || (t.target !== undefined && t.tmode !== 2 && (t.tplayer || !g || !c)) ? 1e9 : t.target !== undefined ? (t.tmode === 2 ? 0 : Math.abs(g.x - c.x) * 1.5 + 300) : Math.abs(t.dx) * 1.5;
+      }
+      if (t.kind === "follow" || t.kind === "afollow") m.dx += 1e9;   // follows another group's moves (or the player): anywhere
+      if (t.kind === "area") { m.dx += Math.abs(t.xy ? t.mx : t.dist) + 30; (m.area = m.area || []).push(t); }
+      if (t.kind === "rotate" || t.kind === "scale") m.rot.push(t);
+      moved.set(t.group, m);
+    }
+    for (const t of trig.list) if (t.kind === "area" && t.center && byGroup.has(t.center)) { const c = byGroup.get(t.center); t.acx = c.x; t.acy = c.y; t.acgroups = groupsOf(c); }
+    for (const t of trig.list) if ((t.kind === "rotate" || t.kind === "scale") && t.center && !many.has(t.center) && byGroup.has(t.center)) {
+      const c = byGroup.get(t.center); t.cx = c.x; t.cy = c.y; t.cgroups = groupsOf(c);
+    }
+    let moveReach = 0;
+    for (const m of moved.values()) moveReach = Math.max(moveReach, m.dx);
+    // the rotate / scale triggers that turn an object of these groups, in the trigger list's order (null = none); by group,
+    // not a walk over every trigger for every object (on the full Hellgate that walk was half of makeWorld)
+    const turnBy = new Map();
+    for (const t of trig.list) if (t.kind === "rotate" || t.kind === "scale") { if (!turnBy.has(t.group)) turnBy.set(t.group, []); turnBy.get(t.group).push(t); }
+    const turnsOf = gs => {
+      const hit = gs.filter((g, i) => turnBy.has(g) && gs.indexOf(g) === i);
+      return !hit.length ? null : hit.length === 1 ? turnBy.get(hit[0]).slice() : hit.flatMap(g => turnBy.get(g)).sort((a, b) => a.k - b.k);
+    };
+    const dyn = [];
+    for (const b of items) {
+      const gs = b.groups.filter(g => moved.has(g));
+      if (!gs.length) continue;
+      b.dyn = true; let rx = 0;
+      for (const g of gs) {
+        rx += moved.get(g).dx;
+        // turning about a centre: anywhere on that circle (plus the centre's own moves)
+        for (const t of moved.get(g).rot) if (t.cx !== undefined) rx += Math.hypot(b.o.x - t.cx, b.o.y - t.cy) * (t.kind === "scale" ? Math.max(1, Math.abs(t.sx), Math.abs(t.sy)) : 1) + moveReach;
+      }
+      b.reach = [b.x0 - rx, b.x1 + rx];
+      b.rots = turnsOf(b.groups);
+      dyn.push(b);
+    }
+    // every object (decoration too) a trigger moves, turns or toggles, for drawing (posedObjects)
+    const posed = [];
+    objects.forEach((o, i) => {
+      const gs = groupsOf(o);
+      if (!gs.some(g => moved.has(g))) return;
+      posed.push({ i, o, groups: gs, rots: turnsOf(gs) });
+    });
+    const cols = new Map();
+    // GD's collision sections: the player is tested only against objects whose CENTRE lies in its own 100-unit x section or
+    // the next one either side (GJBaseGameLayer::checkCollisions: sections xs-1..xs+1, addToSection by m_positionX), unless
+    // the object has "extended collision" (key 511). So a long scaled strip kills only near its middle: oSiriS's and LiniX
+    // Land's 3610 floor strips (GD run 2026-12-09: the player rides through them). Only big solids / hazards / slopes
+    // reach past that range, so only they get a limit. GDLM_SECTIONS=0 = off. Y sections: just below.
+    let secCull = false, ySec = false;
+    // Y sections: a level with "dynamic level height" on (kA37) is cut into cells 100 high too (GD's y is ours + 90, a coordinate up to 0 is
+    // cell 0), so an object counts only while the player is in its cell or one next to it, and the walk of a tick goes column by column and
+    // up inside each. 152430888 in GD, 2026-12-25, tick 8389: a teleport 900 up, and the spider and 0.5x portals at its exit wait a tick.
+    // GDLM_YSEC=0 = one row
+    if (ENV.GDLM_YSEC !== "0" && !fx && /(?:^|,)kA37,1(?:,|;|$)/.test(header || "")) for (const b of items) {
+      const yc = b.yc = yCell(b.o.y), lo = (yc - 1) * 100 - 90, hi = (yc + 2) * 100 - 90;
+      ySec = true;
+      if (!b.dyn && !(b.o.props && b.o.props["511"] === "1") && (b.y0 < lo + 20 || b.y1 > hi - 20)) { b.syLo = yc <= 1 ? -Infinity : lo; b.syHi = hi; }
+    }
+    if (ENV.GDLM_SECTIONS !== "0") for (const b of items) {
+      if (!(b.kind === "solid" || b.kind === "hazard" || b.kind === "slope") || (b.o.props && b.o.props["511"] === "1")) continue;
+      if (b.dyn) { b.secCheck = true; continue; }
+      // a centre exactly on a section's line belongs to the section BEFORE it (152803582 in GD, 2026-12-25, tick 7749: a floor strip 360 wide with
+      // its centre at 13200 is lost at 13300, not 13400; one strip measured). GDLM_SECEDGE=0 = the section after it
+      const sec = b.o.x > 0 ? (ENV.GDLM_SECEDGE !== "0" ? Math.max(0, Math.ceil(b.o.x / 100) - 1) : Math.floor(b.o.x / 100)) : 0, lo = Math.max(0, sec - 1) * 100, hi = (sec + 2) * 100;
+      if (b.x0 < lo - 20 || b.x1 > hi + 20) { b.secLo = sec <= 1 ? -Infinity : lo; b.secHi = hi; secCull = true; }
+    }
+    for (const b of items) {
+      if (b.dyn) continue;
+      for (let c = Math.floor(b.x0 / 30); c <= Math.floor(b.x1 / 30); c++) {
+        if (!cols.has(c)) cols.set(c, []);
+        cols.get(c).push(b);
+      }
+    }
+    const m = /(?:^|,)kA4,(\d+)/.exec(header || "");
+    const startSpeed = m ? (KA4[m[1]] !== undefined ? KA4[m[1]] : 1) : 1;
+    const start = startOf(header);
+    // Level settings "spawn group" (header kA36): GD spawns the player at the height of that group's 38xx marker
+    // (3801 / 3802 / 3805 / 3817 seen). Checked 2026-12-08 on 4 rated levels hands-off in GD (LABS.md "rated ladder
+    // starts"): the player starts at the marker's y (game y = y + 90), its x stays the level's start x. Other 38xx ids
+    // are a guess. GDLM_SPAWNGROUP=0 = off.
+    let spawnY = null;
+    if (ENV.GDLM_SPAWNGROUP !== "0") {
+      const g = (/(?:^|,)kA36,(\d+)/.exec(header || "") || [])[1];
+      if (g && g !== "0") {
+        const inG = o => o.props && o.props[57] && String(o.props[57]).split(".").includes(g);
+        // no 38xx marker in the group: any object of it (Acid #4 / Necrus 105524765: group 1 is one hidden no-touch block
+        // at y 615, and GD spawned the player at 615 -- ladder starts lab, 2026-12-13). GDLM_SPAWNANY=0 = markers only
+        const mk = objects.find(o => o.id >= 3800 && o.id < 3900 && inG(o)) || (ENV.GDLM_SPAWNANY !== "0" ? objects.find(inG) : null);
+        if (mk) spawnY = +mk.y;
+      }
+    }
+    // GD 2.2's level setting "Fix Gravity Bug" (LevelSettingsObject m_fixGravityBug, PlayerObject +0x561): with it on,
+    // PlayerObject::playerIsFallingBugged mirrors its upside-down threshold (-2g < vy, not 2g < vy; gdsolver dp/upd.hpp
+    // fallingBugged). Its header key is ASSUMED kA32 (GD's level-string docs, from memory -- not checked against the game):
+    // the official levels and the user's own levels have no kA keys past kA11, our DEFAULT_HEADER writes kA32,1. Measured
+    // effect: an upside-down ship / UFO pulls the 0.8 / 0.4 gravity in our levels (auto lab v10 / v13 probe logs) and the
+    // 1.2 / 0.6 one below 2g in the mains and the user's runs (6 logs, ~2000 ticks). GDLM_FIXGRAV=0|1 forces it.
+    const fixGrav = ENV.GDLM_FIXGRAV === "1" ? true : ENV.GDLM_FIXGRAV === "0" ? false : /(?:^|,)kA32,1(?:,|;|$)/.test(header || "");
+    // "Fix Radius Collision" (kA39, LevelSettingsObject +0x1cf, read by GJBaseGameLayer::playerCircleCollision; gdsolver
+    // dp/object.hpp hazardHit): with it on, a saw hits when the centre distance < half the player's width + its radius
+    // (a circle round the player); off, the player's rect against the circle. Our DEFAULT_HEADER writes kA39,1; of the
+    // mains only Dash sets it. The room-mover lab clear (2026-11-27) passes a saw at 29.2 from its centre (15 + 12 = 27)
+    // that the rect test kills (PHYSICS.md "Fix Radius Collision"). GDLM_FIXRADIUS=1 / 0 forces it.
+    const fixRadius = ENV.GDLM_FIXRADIUS === "1" ? true : ENV.GDLM_FIXRADIUS === "0" ? false : /(?:^|,)kA39,1(?:,|;|$)/.test(header || "");
+    // ASSUMED, not confirmed: going far above everything in the level counts as a death
+    // time warps (id 1935): x -> the time scale from there on (warpAt), only in a level that has one
+    // a warp in a group (key 57) acts only while none of its groups is toggled off (lib/lives.js's respawn slow-down)
+    const warpL = objects.filter(o => o.id === 1935).map(o => ({ x: o.x, mod: (o.props && o.props["120"] !== undefined) ? +o.props["120"] : 1,
+      groups: o.props && o.props["57"] ? String(o.props["57"]).split(".").map(Number) : null })).sort((a, b) => a.x - b.x);
+    // STATIC CAMERA (1914) on the Y axis: GD's flying band follows the camera (see staticBand); x-crossing ones only
+    // (no channel 170, not an exit 110, axis 101 != 1 = X only), each to its target group's y (key 71) over key 10 s
+    // An exit (110) or an x-only one (101) ends the y hold (tools/camhold.js ends its holds with an exit; ASSUMED: the band is the
+    // portal's again after it -- the static camera lab showed the view's y back on the player, not the band)
+    const aimOf = o => {   // the camera's target, when a trigger can move it: where it is gets read as the player goes (staticAim)
+      const gs = STATICTGT ? groupsOf(o) : [];
+      return gs.length && trig.list.some(t => MOVERS.has(t.kind) && gs.includes(t.group)) ? { o, gs, rots: turnsOf(gs) } : null; };
+    let staticCams = ENV.GDLM_STATICCAM === "off" ? [] : objects.filter(o => o.id === 1914 && o.props && !o.props["170"] &&
+      (String(o.props["110"] || 0) === "1" || String(o.props["101"] || 0) === "1" || byGroup.get(+o.props["71"])))
+      .map(o => String(o.props["110"] || 0) === "1" || String(o.props["101"] || 0) === "1" ? { x: o.x, end: true }
+        : { x: o.x, cy: byGroup.get(+o.props["71"]).y, aim: aimOf(byGroup.get(+o.props["71"])), follow: String(o.props["212"] || 0) === "1", yOnly: String(o.props["101"] || 0) === "2", dur: Math.max(0, +o.props["10"] || 0), ease: +o.props["30"] || 0, rate: +o.props["85"] || 2 })
+      .sort((p, q) => p.x - q.x);
+    while (staticCams.length && staticCams[0].end) staticCams.shift();
+    if (staticCams.some(c => c.aim)) staticCams.moving = true;
+    staticCams.forEach((c, i) => { const p = i ? staticCams[i - 1] : null; c.prev = p && !p.end ? p.cy : c.cy; });
+    if (!staticCams.some(c => !c.end)) staticCams = [];
+    // CAMERA OFFSET (1916) on Y: GD's flying / ball band rides with it (the band lab, 2026-12-04; see offsetBand); x-crossing
+    // ones only (no spawn 62, no touch 11), each to its key 29 over key 10 s, eased on key 30 / 85
+    const camOffs = ENV.GDLM_OFFSETBAND === "off" ? [] : objects.filter(o => o.id === 1916 && o.props && !+(o.props["62"] || 0) && !+(o.props["11"] || 0))
+      .map(o => ({ x: o.x, dy: +o.props["29"] || 0, dur: Math.max(0, +o.props["10"] || 0), ease: +o.props["30"] || 0, rate: +o.props["85"] || 2 }))
+      .sort((p, q) => p.x - q.x);
+    camOffs.forEach((c, i) => { c.prev = i ? camOffs[i - 1].dy : 0; });
+    const camZooms = ENV.GDLM_OFFSETBAND === "off" || ENV.GDLM_ZOOMBAND === "off" ? [] : objects.filter(o => o.id === 1913 && o.props && !+(o.props["62"] || 0) && !+(o.props["11"] || 0))
+      .map(o => ({ x: o.x, dy: +o.props["371"] || 1, dur: Math.max(0, +o.props["10"] || 0), ease: +o.props["30"] || 0, rate: +o.props["85"] || 2 }))
+      .sort((p, q) => p.x - q.x);
+    camZooms.forEach((c, i) => { c.prev = i ? camZooms[i - 1].dy : 1; });
+    // CAMERA MODE (2925): key 111 = free mode. Met inside a flying / ball / spider band it opens the band, without it the band closes again
+    const camModes = ENV.GDLM_CAMMODE === "0" ? [] : objects.filter(o => o.id === 2925 && o.props && !+(o.props["62"] || 0) && !+(o.props["11"] || 0))
+      .map(o => ({ x: o.x, free: String(o.props["111"] || 0) === "1" })).sort((p, q) => p.x - q.x);
+    // a level that starts inside a ramp: the usual start (x 0, y 15) with its middle under a floor slope's line is put on that slope.
+    // Rever Au Fond (108855943) begins on four invisible steep slopes that climb to its first floor at y 210; left where he is, the
+    // player walks under the floor into a closed end, so GD must lift him. How GD does it is UNMEASURED. GDLM_STARTRAMP=0 = off
+    if (spawnY === null && ENV.GDLM_STARTRAMP !== "0" && !(start && (start.mode !== "cube" || start.flip || start.dual))) for (const b of items) {
+      if (b.kind !== "slope" || !(b.up > 0) || b.x0 > C.START_X || b.x1 < C.START_X || b.y0 > C.SIZE / 2) continue;
+      const line = b.y0 + (C.START_X - b.x0) * b.rise;
+      if (line > C.SIZE / 2) spawnY = Math.max(spawnY || 0, line + (start && start.mini ? 9 : C.SIZE / 2) * Math.hypot(1, b.rise));
+    }
+    return { warps: warpL.length && !fx ? warpL : null, objects, header, nObj: objects.length, items, staticCams: staticCams.length ? staticCams : null, camOffs: camOffs.some(c => c.dy || c.prev) || camZooms.some(c => c.dy !== 1 || c.prev !== 1) ? camOffs : null, camZooms: camZooms.length ? camZooms : null, cols, secCull, ySec, dyn, trig, posed, groupObj: byGroup, hasDual: !!(start && start.dual) || items.some(b => b.kind === "dual"), endX: maxX + 90, skyY: maxY + 300, startSpeed, start, spawnY, fixGrav, fixRadius, ringsAll: /(?:^|,)kA40,1(?:,|;|$)/.test(header || ""), twoPlayer: /(?:^|,)kA10,1(?:,|;|$)/.test(header || ""),
+             camModes: camModes.length ? camModes : null, solids: items.filter(b => b.kind === "solid"), hazards: items.filter(b => b.kind === "hazard"), header };
+  }
+
+  // Trap portals: portals of a known level that every route taking them dies after, so passing them untaken is no secret
+  // way (noEffect counts them as changing nothing). Found by solveSweep's trap fallback (trapSkips, printed by
+  // tools/difficulty_solve.js) and checked against a real-game plan before they go here. Key: id@x,y#objects in the level
+  // (the level's object count as its fingerprint; a frame world is matched on the level's own coordinates).
+  //  - Dash (official 22): the 1x speed portal at x 2745 beside the cube portal: at 1x the mini cube meets the spikes a
+  //    move trigger lowers into its lane at x ~3460; gdsolver's real-game plan goes under it at 3x (2026-11-25).
+  //  - Dash: the small 2902 teleport at (15555, 615) inside the rotation maze (blocks 500-548): GD sends the player round the
+  //    maze twice (gdsolver's notes on GD's runs: a channel-10 Move fires on the second pass, the ship portal at 15765, 555 is
+  //    switched on at the third crossing of x 15765), so the first pass goes by it untouched (2026-11-30, PHYSICS.md "Dash's
+  //    rotation maze"). Not a real-game plan check yet: the route must still go round again and take the ship.
+  const TRAPS = new Set(["201@2745,149#18329", "2902@15555,615#18329"]);
+  const TRAP_COUNTS = new Set([...TRAPS].map(k => +k.split("#")[1]));   // the object counts they name: no key is built for another level
+  function warpAt(w, x, s) {
+    let m = 1;
+    for (const v of (w.base || w).warps) { if (v.x > x) break; if (v.groups && s && s.off && v.groups.some(g => s.off[g])) continue; m = v.mod; }
+    return m > 1 ? 1 : m;
+  }
+  // ---- rotated gameplay (id 2900): frames ----
+  // GD 2.2 turns the gameplay, not the world: the player's travel and gravity directions change (Dash, 20 of them;
+  // PHYSICS.md "Rotated gameplay"). The sim keeps every rule as "x is the travel, y is up" by stepping a state in the
+  // coordinates of its FRAME, against a copy of the level turned into that frame (frameWorld, built once per frame).
+  // A frame is the heading hd: 0 +X, 1 -X (reverse), 2 -Y, 3 +Y, with GD's local up U = +Y for the horizontal ones and
+  // +X for the vertical ones (gdsolver: frames 1 and 3 both have GD's up at +X; reverse keeps upside-down as it was), so
+  // s.grav stays GD's upside-down flag and s.vy GD's y velocity. (u, v) = (P.T, P.U): hd 1 and 3 are mirrors.
+  const HEAD = [{ T: [1, 0], U: [0, 1], rot: 0 }, { T: [-1, 0], U: [0, 1], rot: 0, mirror: true },
+                { T: [0, -1], U: [1, 0], rot: -90 }, { T: [0, 1], U: [1, 0], rot: 90, mirror: true }];
+  const toF = (hd, X, Y) => { const h = HEAD[hd]; return [X * h.T[0] + Y * h.T[1], X * h.U[0] + Y * h.U[1]]; };
+  const fromF = (hd, u, v) => { const h = HEAD[hd]; return [u * h.T[0] + v * h.U[0], u * h.T[1] + v * h.U[1]]; };
+  // the player's world position (the level's own coordinates)
+  function worldXY(s) { return s.hd ? fromF(s.hd, s.x, s.y) : [s.x, s.y]; }
+  // an object as the frame sees it: mirrored (flipX toggled, rotation negated), then turned a quarter
+  function xformObj(hd, o) {
+    if (!hd) return o;
+    const h = HEAD[hd], [u, v] = toF(hd, o.x, o.y);
+    let rot = o.rot || 0, flipX = !!o.flipX;
+    if (h.mirror) { rot = -rot; flipX = !flipX; }
+    return Object.assign({}, o, { x: u, y: v, rot: rot + h.rot, flipX });
+  }
+  // the level turned into frame hd (kept on the base world); hd 0 is the base world itself
+  function frameWorld(w, hd) {
+    const base = w.base || w;
+    if (!hd) return base;
+    const F = base.frames || (base.frames = []);
+    if (!F[hd]) {
+      const fw = makeWorld(base.objects.map(o => xformObj(hd, o)), base.header, hd);
+      for (const b of fw.items) if (TRAPS.has(base.objects[b.i].id + "@" + base.objects[b.i].x + "," + base.objects[b.i].y + "#" + base.objects.length)) b.trap = true;
+      fw.base = base; fw.hd = hd; fw.endX = Infinity; fw.skyY = Infinity; fw.startSpeed = base.startSpeed;
+      F[hd] = fw;
+    }
+    return F[hd];
+  }
+  const fwOf = (w, s) => (s && s.hd) || w.base ? frameWorld(w, (s && s.hd) || 0) : w;
+  // GD 2.2's trigger queue (GJBaseGameLayer::checkSpawnObjects, read from the disassembly by gdsolver, frames.hpp): the
+  // triggers the player passes sit in per-channel buckets (key 170, default 0), each sorted once (key 115 "ord", then the
+  // channel's axis); every tick GD walks ONLY the active channel from its cursor and stops at the first element the
+  // player has not passed -- along world x, or world y while the frame is turned; backwards when the channel's reverse
+  // bit is set. A 2900 with 171 switches the active channel to 173 (reverse bit = its travel is -X or -Y), and turns the
+  // gameplay unless 172 ("channel only"); at most one turn a tick. So triggers in a turned section fire by their own
+  // channel, and the level's ordinary ones (channel 0) wait while another channel is active. Only built for a level
+  // that has a 2900 or a channel; every other level keeps the plain x walk (T.byX), unchanged.
+  const MV = { 1: [0, 1], 2: [0, -1], 3: [-1, 0], 4: [1, 0] };          // 166 / 167 directions: up, down, left, right
+  const GND_HD = { 4: 0, 3: 1, 2: 2, 1: 3 };
+  function rotQDir(rot, flipX) {   // GD's getObjectDirection: 1 y asc, 2 y desc, 3 x desc, 4 x asc
+    const r = Math.trunc(rot) % 360;
+    if (r === 0) return flipX ? 3 : 4;
+    if (r === 180 || r === -180) return flipX ? 4 : 3;
+    if (r === 90 || r === -270) return flipX ? 1 : 2;
+    if (r === 270 || r === -90) return flipX ? 2 : 1;
+    return 4;
+  }
+  function buildQueue(objects, T) {
+    const rots = [];
+    objects.forEach((o, i) => {
+      if (o.id !== 2900) return;
+      const p = o.props || {}, gnd = +p["167"] || 0, rot = o.rot || 0;
+      const hd = GND_HD[gnd] !== undefined ? GND_HD[gnd] : [0, 2, 1, 3][((Math.round(rot / 90) % 4) + 4) % 4];
+      rots.push({ i, x: o.x, y: o.y, rot, flipX: !!o.flipX, hd, gnd: gnd || [4, 3, 2, 1][hd],
+                  mv: +p["166"] || 0, modY: p["169"] === "1" ? (p["583"] !== undefined ? +p["583"] : 0) : 1, ovr: p["584"] === "1",
+                  chan: +p["170"] || 0, ord: +p["115"] || 0, swarm: p["171"] === "1", swch: +p["173"] || 0, chanOnly: p["172"] === "1",
+                  touch: p["11"] === "1" });
+    });
+    const chanOf = t => +((objects[t.i].props || {})["170"]) || 0;
+    if (!rots.length && !T.byX.some(t => chanOf(t))) return null;
+    const dir = new Map();
+    for (const r of rots) if (r.swarm && !dir.has(r.swch)) dir.set(r.swch, rotQDir(r.rot, r.flipX));
+    const chans = new Map();
+    const add = (ch, e) => { if (!chans.has(ch)) chans.set(ch, []); chans.get(ch).push(e); };
+    for (const t of T.byX) add(chanOf(t), { k: t.k, i: t.i, px: t.x, py: t.y, ord: +((objects[t.i].props || {})["115"]) || 0 });
+    for (const r of rots) if (!r.touch) add(r.chan, { r, i: r.i, px: r.x, py: r.y, ord: r.ord });
+    for (const [ch, L] of chans) {
+      const d = dir.get(ch) || 4, ax = e => d === 1 ? e.py : d === 2 ? -e.py : d === 3 ? -e.px : e.px;
+      L.sort((a, b) => a.ord !== b.ord ? a.ord - b.ord : Math.trunc(a.ord + ax(a)) - Math.trunc(b.ord + ax(b)) || a.i - b.i);
+    }
+    return { chans, rots, dir };
+  }
+  // the turn itself (PlayerObject::rotateGameplay, gdsolver's measurements on Dash): the world point carries over; 166
+  // sets gravity (upside down when it points along the new frame's up); a turn onto the other axis sets the y speed to
+  // the travel speed x the trigger's velocity mod (169 edit velocity: 583, else x1; 584 override: 583 itself), a turn
+  // that only reverses keeps it (halved if gravity flips, as flipGravity does). Ground contact and the flying band end.
+  const TURN_EDGE = !(typeof process !== "undefined" && process.env && process.env.GDLM_TURNEDGE === "0");
+  function rotateGameplay(s, r) {
+    const h0 = s.hd || 0, h1 = r.hd;
+    const [X, Y] = fromF(h0, s.x, s.y);
+    let g = s.grav;
+    if (MV[r.mv]) { const G = MV[r.mv], U = HEAD[h1].U; g = G[0] * U[0] + G[1] * U[1] > 0 ? -1 : 1; }
+    const sameAxis = (h0 >= 2) === (h1 >= 2);
+    if (sameAxis) { if (g !== s.grav) s.vy *= 0.5; }
+    else s.vy = q3(r.ovr ? r.modY : r.modY * SPEEDS[s.sp].x);
+    s.grav = g;
+    if (s.prev) { const [pX, pY] = fromF(h0, s.prev[0], s.prev[1]), [pu, pv] = toF(h1, pX, pY); s.prev = [pu, pv, s.prev[2]]; }
+    const [u, v] = toF(h1, X, Y);
+    s.x = u; s.y = v; s.hd = h1;
+    s.grounded = false; s.onSlope = false; s.og = false; s.act = "turn";
+    if (TURN_EDGE) s.slopeEdge = false;   // a turn ends the slope contact too: no slope launch the tick after (GDLM loop lab v2; GD unchecked; GDLM_TURNEDGE=0 = off)
+    if (!sameAxis) { s.floorY = h1 >= 2 ? -Infinity : 0; s.ceilY = Infinity; }
+  }
+  // walk the active channel (see buildQueue); fire(t) fires a gameplay trigger; returns true when the frame turned
+  function walkQueue(Q, T, s, fire, offT) {
+    const [wx, wy] = worldXY(s);
+    for (;;) {
+      const ch = s.ch || 0, L = Q.chans.get(ch);
+      if (!L) return false;
+      const i = (s.cq && s.cq[ch]) || 0;
+      if (i >= L.length) return false;
+      const e = L[i], rev = ((s.crev || 0) >> ch) & 1, vert = (s.hd || 0) >= 2;
+      const ref = vert ? wy : wx, p = vert ? e.py : e.px;
+      if (!rev ? ref < p : p < ref) return false;
+      s.cq = Object.assign({}, s.cq); s.cq[ch] = i + 1;
+      if (e.r) {
+        const r = e.r;
+        if (r.swarm) { s.ch = r.swch; s.crev = (r.gnd === 2 || r.gnd === 3) ? ((s.crev || 0) | (1 << r.swch)) : ((s.crev || 0) & ~(1 << r.swch)); }
+        if (!r.chanOnly) { rotateGameplay(s, r); return true; }
+      } else { const t = T.list[e.k]; if (!offT(t)) fire(t, s.tick); }
+    }
+  }
+
+  // ---- triggers that change the level as you play: move, toggle, spawn ----
+  // Read from the object keys (GD 2.2): 51 target group, 57 an object's groups ("3.7"), 28/29 move
+  // x/y in units (30 = a block), 10 duration (s), 30 easing, 85 easing rate, 56 toggle on (1) / off,
+  // 63 spawn delay (s), 11 touch triggered, 62 spawn triggered.
+  // A trigger fires when the player's x passes its x, a touch-triggered one when the player's box
+  // meets its 30x30, a spawn-triggered one only when a spawn trigger calls its group.
+  // NOT modelled: move "lock to player" (58/59), "move to target" (100), follow, rotate, the
+  // player being carried by a block moving sideways (carried DOWN is modelled: GDLM_CARRY). sure:false -- checked on the plans only.
+  function groupsOf(o) {
+    const g = o.props && o.props["57"];
+    return g ? String(g).split(".").map(Number).filter(n => n > 0) : [];
+  }
+  // Which triggers can change the gameplay (2026-11-29, PERF.md "Deco triggers"): a move / rotate / scale / follow /
+  // toggle on a group that holds a gameplay object (or a live trigger, for toggles), a spawn / random that reaches a live
+  // trigger, a stop on a live trigger's group; a live one's target, centre and followed group count as gameplay too.
+  // The rest only move deco: the sweep (GAMEONLY) does not fire them -- every state copied s.fired for each of them,
+  // 18% of a decorated level's search. Routes are the same; GDLM_GAMEONLY=0 fires everything.
+  const STATICTGT = ENV.GDLM_STATICTGT !== "0";   // a static camera's target counts where it has been moved to (staticAim)
+  const MOVERS = new Set(["move", "rotate", "scale", "follow", "pfollow", "afollow", "kfanim"]);
+  function markLive(T, items, objects) {
+    const R = new Set();
+    for (const b of items) for (const g of b.groups) R.add(g);
+    for (const g of T.cgroups || []) R.add(g);
+    for (const o of objects) if (o.id === 1935) for (const g of groupsOf(o)) R.add(g);   // a time warp a toggle switches off (warpAt)
+    // the object a static camera aims at sets the flying band (staticBand), so what moves that object is gameplay too
+    if (STATICTGT) { const aims = new Set(objects.filter(o => o.id === 1914 && o.props && +o.props["71"]).map(o => +o.props["71"]));
+      if (aims.size) for (const o of objects) { const gs = groupsOf(o); if (gs.some(g => aims.has(g))) for (const g of gs) R.add(g); } }
+    const L = T.list, live = new Set();
+    // a move on a group a rotate also turns starts with the rotate's lag (GLUNGUS run 8, 2026-12-17: the 918 of group 35,
+    // moved by two 901s and turned by a 1346, ran 2 ticks behind the sim through both moves; plain moves are on time).
+    // GDLM_MOVEROTLAG=1 = on (under test)
+    if (MOVEROTLAG) { const rg = new Set(L.filter(u => u.kind === "rotate").map(u => u.group));
+      for (const u of L) if (u.kind === "move" && rg.has(u.group)) u.lag = ROT_LAG; }
+    const inLive = g => L.some(u => live.has(u.k) && u.groups.includes(g));
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const t of L) {
+        if (live.has(t.k)) continue;
+        let on = false;
+        if (t.kind === "spawn" || t.kind === "event" || t.kind === "coll") on = (T.byGroup.get(t.group) || []).some(u => live.has(u.k));
+        else if (t.kind === "ring") on = (T.byGroup.get(t.group) || []).some(u => live.has(u.k)) || R.has(t.group) || inLive(t.group);
+        else if (t.kind === "random") on = [t.group, t.groupB].some(g => (T.byGroup.get(g) || []).some(u => live.has(u.k)));
+        else if (t.kind === "arandom") on = t.picks.some(([g]) => (T.byGroup.get(g) || []).some(u => live.has(u.k)));
+        else if (t.kind === "stop") on = inLive(t.group);
+        else if (t.kind === "pickup" || t.kind === "icmp" || t.kind === "iedit" || t.kind === "tp" || t.kind === "end" || t.kind === "area" || t.kind === "options" || t.kind === "gravmod") on = true;   // a teleport moves the player: always live; items can switch gameplay on and off (instant count): always live
+        else on = R.has(t.group) || ((t.kind === "toggle" || t.kind === "icount" || t.kind === "touchreg") && inLive(t.group));
+        if (!on) continue;
+        live.add(t.k); t.live = true; changed = true;
+        for (const g of [t.fgroup, t.target, t.tcenter, t.center, t.sg1, t.sg2]) if (g) R.add(g);
+      }
+    }
+    T.nLive = live.size;
+  }
+  // playWorld(w): the same level for questions about PLAY only (timing windows, does this route live): triggers that only
+  // move deco never fire there. On the full Hellgate each firing copied the record of every trigger fired so far, 54% of the
+  // time of its timing windows (PERF.md "Play worlds"). The player's path is the same tick for tick; the states carry no
+  // deco record, so never draw from them (lib/vfx.js, posedObjects of a deco object). GDLM_GAMEONLY=0 = the world itself.
+  const PLAYW = new WeakMap();
+  function playWorld(w) {
+    if (!w || w.base || w.playOnly || !w.trig || ENV.GDLM_GAMEONLY === "0" || w.trig.nLive === w.trig.list.length) return w;
+    const p = PLAYW.get(w);
+    // the caller may have changed w since (a start state, coins): all but the play world's own three fields are taken again.
+    // A spread, then field by field: Object.assign into it made it a dictionary-mode object, and every read of the world in
+    // step() went through V8's slow generic lookup (PERF.md "One class of state")
+    if (p) { for (const k in w) if (p[k] !== w[k] && k !== "trig" && k !== "frames" && k !== "playOnly") p[k] = w[k]; return p; }
+    const T = w.trig, some = a => { const l = a && a.filter(t => t.live); return l && l.length ? l : null; };
+    const q = { ...w, trig: { ...T, lock: some(T.lock), follow: some(T.follow), pf: some(T.pf), afS: some(T.afS), hasToggle: undefined, hasTouch: undefined }, frames: undefined, playOnly: true };
+    PLAYW.set(w, q);
+    return q;
+  }
+  // SPAWN REMAP (GD 2.2, 1268 key 442 = "old.new.old.new..."): what the spawned triggers act on is swapped, the group ids they name
+  // read through the pairs, and spawns they set off pass it on (their own pairs first); 441 = 1 on a spawn: remaps from
+  // above stop there. Dash (22) in GD, 2026-12-24, tick 6206: a touched block's spawn calls the moves written for group 100
+  // with "100.494.101.495", and block 494 sinks. Each remapped firing is its own trigger here (copies in groups below 0), so all
+  // that is keyed by a trigger (fired, delays, stops) keeps them apart. Item ids are not swapped (unread). GDLM_REMAP=0 = off
+  const REMAP = ENV.GDLM_REMAP !== "0", REMAP_MAX = 60000;
+  const CALLS = new Set(["spawn", "event", "coll", "random", "arandom", "icmp"]);   // their groups are CALLED: the callee needs the map too
+  function remapSpawns(objects, list, byGroup) {
+    const own = t => { const v = objects[t.i].props["442"]; if (t.kind !== "spawn" || !v) return null;
+      const a = String(v).split(".").map(Number), m = new Map(); for (let k = 0; k + 1 < a.length; k += 2) if (a[k] !== a[k + 1]) m.set(a[k], a[k + 1]);
+      return m.size ? m : null; };
+    const base = list.filter(own);
+    if (!base.length) return;
+    const made = new Map(), called = new Map(byGroup), plain = new Map(base.map(t => [t, Object.assign({}, t)]));   // the level's own callees, as written
+    let next = -1;
+    const to = (g, m) => m && m.has(g) ? m.get(g) : g;
+    const call = (g, m) => {   // the group that stands for "g called under the map m"
+      if (!m || !m.size || !called.has(g)) return g;
+      const key = g + "|" + [...m].sort((a, b) => a[0] - b[0]).join(";");
+      if (made.has(key)) return made.get(key);
+      if (list.length > REMAP_MAX) return g;
+      const v = next--; made.set(key, v);
+      const copies = called.get(g).map(u => { const c = Object.assign({}, plain.get(u) || u); list.push(c); return c; });
+      byGroup.set(v, copies);
+      for (const c of copies) point(c, m);
+      return v;
+    };
+    const point = (t, m) => {   // t's group fields read through the map m it is called under
+      const mine = own(t);
+      if (CALLS.has(t.kind)) {
+        let down = t.kind === "spawn" && objects[t.i].props["441"] === "1" ? null : m;
+        if (mine) { const c = new Map(down || []); for (const [a, b] of mine) c.set(a, to(b, down)); down = c; }
+        const via = g => g ? call(to(g, m), down) : g;
+        t.group = via(t.group);
+        if (t.groupB) t.groupB = via(t.groupB);
+        if (t.kind === "icmp") { t.sg1 = via(t.sg1); t.sg2 = via(t.sg2); }
+        if (t.picks) t.picks = t.picks.map(([g, c]) => [via(g), c]);
+        return;
+      }
+      if (t.kind === "iedit") return;
+      for (const k of ["group", "target", "tcenter", "center", "fgroup", "afL"]) if (t[k]) t[k] = to(t[k], m);
+    };
+    for (const t of base) point(t, null);
+    list.forEach((t, k) => { t.k = k; });
+  }
+  let GAMEONLY = false;
+  const MOVEROTLAG = ENV.GDLM_MOVEROTLAG === "1";
+  // saw radii measured in GD where OpenGD's table is off. 1705: 32.7, not 32.3 (GLUNGUS run 8, 2026-12-17: GD killed a ship
+  // 62.26 from a 1.447 x 1705 at the saw's frame-held place, the sim's 15 + 46.74 let it through; probeagree --all 719
+  // attempts: 0 lost, 1 more exact). SCALED ones only: GDLM 120 v10 in GD passes a 1705 of normal size at 47.52, so there it is 32.52 at most. GDLM_SAWR="id:r,..." adds / overrides, GDLM_SAWR=off = OpenGD's radii
+  const SAW_R = ENV.GDLM_SAWR === "off" ? {} : { 1705: 32.7 };
+  if (ENV.GDLM_SAWR && ENV.GDLM_SAWR !== "off") for (const kv of String(ENV.GDLM_SAWR).split(",").filter(Boolean)) { const [k, v] = kv.split(":"); SAW_R[+k] = +v; }
+  const sawR = (o, d) => SAW_R[o.id] !== undefined && (ENV.GDLM_SAWR || Math.max(...O.scaleOf(o)) !== 1) ? SAW_R[o.id] : d.r || 0;
+  const ROT_LAG = ENV.GDLM_ROTLAG !== undefined ? +ENV.GDLM_ROTLAG : 2;   // ticks (12-15 order lab)
+  // Things to collect: 2.1's key, heart, potion, skull and small coin (1275, 1587, 1589, 1598, 1614) and 2.2's pixel items
+  // (4401-4539). Each does one of two jobs the moment the player touches it, once: "pickup item" (381 = 1, 2.1's 79 = 1) adds
+  // one to item 80 (78 = 1 takes one away), "toggle trigger" (382 = 1, 79 = 2) switches group 51 on (56 = 1) or off. The keys
+  // are read off nine community levels: in Spectral Mansion (151331147) the five of seven items with 381 are what the item
+  // compares after them count (1, 2, 3, 4, 5), and each pushes the wall behind the player back. UNMEASURED in GD, and so is
+  // their reach (30 x 30 times the scale here). GDLM_COLLECT=0 = scenery, as before
+  const COLLECT = ENV.GDLM_COLLECT !== "0", COLLECTS = new Set([1275, 1587, 1589, 1598, 1614]);
+  const collectKind = (id, p) => !COLLECT || !(COLLECTS.has(id) || id >= 4401 && id <= 4539) ? null
+    : (p["381"] === "1" || p["79"] === "1") && +p["80"] ? "pickup" : (p["382"] === "1" || p["79"] === "2") && +p["51"] ? "toggle" : null;
+  function readTriggers(objects, fx) {
+    const list = [];
+    objects.forEach((o, i) => {
+      const p = o.props || {}, id = o.id;
+      const col = collectKind(id, p);
+      const kind = col ? col : id === 901 ? "move" : id === 1049 ? "toggle" : id === 1268 ? "spawn" : id === 1346 ? "rotate" : id === 1616 ? "stop"
+        : id === 1347 ? "follow" : id === 2067 ? "scale" : id === 1912 ? "random"
+        : id === 1817 ? "pickup" : id === 1811 ? "icount" : id === 1814 && ENV.GDLM_PFOLLOW !== "0" ? "pfollow" : id === 3016 && ENV.GDLM_AFOLLOW !== "0" ? "afollow" : id === 3033 && ENV.GDLM_KFANIM !== "0" ? "kfanim" : id === 3620 && ENV.GDLM_ICMP !== "0" ? "icmp" : id === 3619 && ENV.GDLM_ICMP !== "0" ? "iedit" : id === 3604 ? "event" : id === 1815 ? "coll" : id === 1594 ? "ring" : id === 3022 ? "tp" : id === 3600 ? "end" : id === 2899 && (+p["165"] || (+p["199"] && CTL2)) ? "options" : id === 2066 && ENV.GDLM_GRAVTRIG !== "0" ? "gravmod" : id === 1595 && ENV.GDLM_TOUCHTRIG !== "0" ? "touchreg" : id === 2068 && ENV.GDLM_ARANDOM !== "0" ? "arandom" : id === 1917 && ROOMS ? "reverse" : id === 1611 && ROOMS ? "count" : id === 3607 && ROOMS ? "seq" : (id === 3006 || (id === 3007 && ENV.GDLM_AROTATE !== "0") || (id === 3008 && ENV.GDLM_ASCALE !== "0")) && ENV.GDLM_AREA !== "0" ? "area" : null;
+      if (!kind) return;
+      const t = { i, kind, x: o.x, y: o.y, group: +p["51"] || 0, touch: p["11"] === "1" || !!col, spawned: p["62"] === "1" && !col,
+                  groups: groupsOf(o) };
+      // items (LIVES.md): pickup 1817 adds 77 to item 80 (139 override = set to it: ASSUMED key); instant count 1811 toggles
+      // group 51 (56 on / off) when item 80 compares to 77 by 88 (0 equal, 1 larger, 2 smaller). Keys from 2.1's format and
+      // the census of 50 rated 2.2 levels (tools/itemkeys.js), UNCHECKED in GD until the lives lab runs (LABS.md)
+      if (kind === "pickup" || kind === "icount") { t.item = +p["80"] || 0; t.count = +p["77"] || 0; }
+      if (kind === "pickup") t.override = p["139"] === "1";
+      if (col === "pickup") { t.count = p["78"] === "1" ? -1 : 1; t.override = false; }
+      if (kind === "icount") { t.cmp = +p["88"] || 0; t.on = p["56"] === "1"; }
+      // item compare 3620 (GD 2.2; GJBaseGameLayer::activateItemCompareTrigger in the 2.2081 decompile): item 1 (476 its kind,
+      // 80 its id) op 480 (1 + 2 - 3 x 4 /, 0 = x) mod 479, against item 2 (477, 95) op 481 mod 483 or mod 483 alone, compared
+      // by 482 (0 ==, 1 >, 2 >=, 3 <, 4 <=, 5 !=) within tolerance 484; rounding 485 / 486 (1 round 2 floor 3 ceil), sign
+      // 578 / 579 not modelled. True spawns group 51, false group 71. Item kinds 1 item, 2 timer, 3 points, 4 main time,
+      // 5 attempts (the kind names from the 2.2 editor, UNCHECKED): timer and points read 0, attempts GDLM_ATTEMPT (default 2:
+      // a solve is a run after a first try -- Blissful Anguish kills attempt 1 on purpose, 3620 "attempts > 1" switches its
+      // spikes off). GDLM_ICMP=0 = not modelled (2026-12-13)
+      if (kind === "icmp") { const n = (k, d) => p[k] !== undefined && p[k] !== "" ? +p[k] : d;
+        Object.assign(t, { item: n("80", 0), item2: n("95", 0), m1: n("476", 0), m2: n("477", 0), mod1: n("479", 1), mod2: n("483", 0),
+          r1: n("480", 0), r2: n("481", 0), r3: n("482", 0), tol: n("484", 0), rd1: n("485", 0), rd2: n("486", 0), sg1: n("51", 0), sg2: n("71", 0) }); }
+      // item edit 3619 (activateItemEditTrigger): value = item 1 (476, 80) op 481 item 2 (477, 95), op 482 mod 479 -- or mod 479
+      // alone with no item --, rounded 485, then put into the target (478 its kind, 51 its id) by 480 (0 =, 1 +=, 2 -=,
+      // 3 *=, 4 /=), rounded 486. Only target kind 1 (an item) is kept; timers / points are not modelled. The decompile
+      // applies the mod only when item 2 is used; read as "when an item is used" (UNCHECKED in GD). GDLM_ICMP=0 = off
+      // follow player y 1814 (GJBaseGameLayer::processPlayerFollowActions, every 240 Hz step): each object of group 51 moves
+      // toward the player's y `delay` s ago (91; GD keeps it every 0.01 s) + offset 92, by speed 90 x 60 dt (clamped 0..1),
+      // at most max speed 105 x 60 dt a step (0 = no cap), for duration 10 s (-1 = for good). Modelled for the group as one
+      // body (GD moves each object on its own, so a tall group closes up: not modelled). GDLM_PFOLLOW=0 = off. Measured in GD on
+      // 2026-12-23 (GDLM Echo room lab, 12 groups, delays 0.8-2.525 s, 0.9 units rms): the delay counts in whole 0.01 s and GD
+      // remembers no further back than 1.99 s, a longer delay is played as 1.99 s; GDLM_PFCAP=0 = the old uncapped delay
+      if (kind === "pfollow") { const n = (k, d) => p[k] !== undefined && p[k] !== "" ? +p[k] : d;
+        t.pspd = n("90", 1); t.pdly = Math.max(0, n("91", 0)); if (ENV.GDLM_PFCAP !== "0") t.pdly = Math.min(1.99, Math.floor(t.pdly * 100 + 1e-6) / 100); t.poff = n("92", 0); t.pmax = n("105", 0);
+        const d = n("10", 0.5); t.dur = d < 0 ? Infinity : d * C.TPS; }
+      // advanced follow 3016 (GJBaseGameLayer::processAdvancedFollowAction), its common form only: mode 367 = 0 with easing
+      // 361 <= 1 moves each object of group 51 by the whole way to its target every step, so it sits ON the target: player 1
+      // (138 = 1) or group 71's object; 306 / 307 = x / y only. The GDLM follow keyframe lab (2026-12-12) saw exactly that.
+      // GDLM_AFOLLOW=0 = off (2026-12-13).
+      // Its other forms (run 11, 2026-12-13, from the same function; GDLM_AFFULL=0 = left out as before): delay 292, max speed
+      // 298, max range 308, easing 361 > 1, mode 367 = 1 (accelerate 334 with friction 558, near distance 359 / near
+      // acceleration 357 / near friction 561) and 2 (steer 316, low / high steer 318 / 320 under / over speed 322 / 324, break
+      // 326 / 328 / 330 / 332, start speed 300 at direction 563) step a velocity each tick toward the target as it was `delay`
+      // s ago (stepAfollow). GD draws per-object variances from m_varianceValues and fast_rand: the sim takes the mean (0 for
+      // the first, half the variance for fast_rand). The group moves as one body by its first object (GD moves each object
+      // by its own distance; the same where a group's objects sit together). UNCHECKED in GD: only the snap form was in a lab.
+      if (kind === "afollow") { const n = (k, d) => p[k] !== undefined && p[k] !== "" ? +p[k] : d;
+        t.afP = p["138"] === "1"; t.afL = n("71", 0); t.afX = p["306"] === "1"; t.afY = p["307"] === "1";
+        if (!t.afP && !t.afL) return;
+        const mode = n("367", 0), ease = n("361", 0), dly = n("292", 0), maxs = n("298", 0), rng = n("308", 0), h = k => n(k, 0) * 0.5;
+        if (mode || ease > 1 || dly || maxs || rng) {
+          if (ENV.GDLM_AFFULL === "0") return;
+          t.afS = { mode, ease, dly: Math.max(0, dly), maxs, rng, acc: n("334", 0), fr: n("558", 0), nearD: n("359", 0), nearA: n("357", 0),
+            nearF: n("561", 0), steer: n("316", 0) + h("317"), sLow: n("318", 0) + h("319"), sHigh: n("320", 0) + h("321"),
+            rLow: n("322", 0) + h("323"), rHigh: n("324", 0) + h("325"), brk: n("326", 0) + h("327"), brkA: (n("328", 0) + h("329")) * 0.017453,
+            brkS: n("330", 0) + h("331"), brkLim: n("332", 0) + h("333"), sSpd: n("300", 0) + h("301"), sDir: n("563", 0) + h("564"),
+            sMode: n("572", 0), tDir: p["305"] === "1" };
+        } }
+      // keyframe animation 3033 (GJBaseGameLayer::playKeyframeAnimation -> GJEffectManager's keyframe command, run 11,
+      // 2026-12-13): group 51 walks the path of the keyframe objects 3032 in group 76 (their keyframe group 373, in their
+      // 374 order), relative to the first key, x by 521 and y by 545 (absent = 0: GD saves them only when not 0), each
+      // segment the key's 10 seconds (x the time mod 520, a GUESS: unread, 1 in the lab) eased by its 30 / 85; a key with
+      // curve 378 makes the path a natural cubic spline over time (tk::spline) as the follow keyframe lab saw (x even, y a
+      // smooth curve). Rotation / scale keys, close loop 376, spawn 51 on a key and centre 71 are left out. The keyframe
+      // lab checked the path (GDLM follow keyframe lab, 2026-12-12); 16 ladder levels move hitboxes with it.
+      // GDLM_KFANIM=0 = off.
+      if (kind === "kfanim") { const n = (k, d) => p[k] !== undefined && p[k] !== "" ? +p[k] : d;
+        t.xm = n("521", 0); t.ym = n("545", 0); const tm = n("520", 1) || 1, ag = n("76", 0);
+        if (!t.group || !ag || (!t.xm && !t.ym)) return;
+        const ks = objects.filter(q => q.id === 3032 && groupsOf(q).includes(ag));
+        if (ks.length < 2) return;
+        const kg = +(ks[0].props && ks[0].props["373"]) || 0;
+        const K = ks.filter(q => (+(q.props && q.props["373"]) || 0) === kg).sort((a, b) => (+(a.props["374"] || 0)) - (+(b.props["374"] || 0)));
+        if (K.length < 2) return;
+        const kp = (q, k, d) => q.props && q.props[k] !== undefined && q.props[k] !== "" ? +q.props[k] : d;
+        t.keys = K.map(q => ({ x: q.x, y: q.y, d: Math.max(0, kp(q, "10", 0)) * tm, e: kp(q, "30", 0), r: kp(q, "85", 2), c: kp(q, "378", 0) === 1 }));
+        let T0 = 0; for (const q of t.keys) { q.t = T0; T0 += q.d; }
+        if (t.keys.some(q => q.c)) { const ts = t.keys.map(q => q.t); t.splX = natSpline(ts, t.keys.map(q => q.x)); t.splY = natSpline(ts, t.keys.map(q => q.y)); }
+        t.ext = Math.max(...t.keys.map(q => Math.abs(q.x - t.keys[0].x))) * Math.abs(t.xm);
+      }
+      if (kind === "iedit") { const n = (k, d) => p[k] !== undefined && p[k] !== "" ? +p[k] : d;
+        Object.assign(t, { item: n("80", 0), item2: n("95", 0), m1: n("476", 0), m2: n("477", 0), tm: n("478", 0), tid: n("51", 0),
+          mod1: n("479", 1), r1: n("480", 0), r2: n("481", 0), r3: n("482", 0), rd1: n("485", 0), rd2: n("486", 0) }); }
+      // listeners (STORYFIGHT.md "GD's interaction triggers"; keys from 48 rated 2.2 levels, tools/itemkeys.js --ids 3604,1815,
+      // and the event list from GD's GJGameEvent enum, Geode bindings): once fired (x, touch or spawned) a listener stays on
+      // and SPAWNS group 51 each time its event happens. Event trigger 3604: 430 = the events ("69.70"; 69 JumpPush = the
+      // button goes down in any mode, 70 JumpRelease; other events not modelled). Collision trigger 1815: block A
+      // id 80 (or the player, 138 = 1) meets collision block (1816) id 95; 93 = on exit instead. UNCHECKED in GD.
+      if (kind === "event") t.events = new Set(String(p["430"] || "").split(".").map(Number).filter(n => n > 0));
+      if (kind === "coll") { t.ca = +p["80"] || 0; t.cb = +p["95"] || 0; t.cp1 = p["138"] === "1"; t.cexit = p["93"] === "1"; }
+      // the end trigger (3600, GD 2.2): fired (x, touch or spawned) it ends the level there, a clear (35 of the 57 rated
+      // ladder levels carry one, often with deco or a cut-scene past it, so the last object's x is not the level's end).
+      // 51 = where the end walls go (not needed for the clear). UNCHECKED in GD. GDLM_END3600=0 = not modelled
+      if (kind === "end" && ENV.GDLM_END3600 === "0") return;
+      // the options trigger (2899) key 165: 1 = player 1's button does nothing, -1 = back on. MEASURED in GD (GDLM options lab,
+      // probe run 2026-12-12): a press while off does not jump, a press after -1 does, and a button held across the -1 jumps
+      // the tick the controls come back (199 did nothing to player 1). Other 2899 keys are not modelled. GDLM_OPT165=0 = off
+      // a 2899 with key 170 is in that trigger channel: it fires only while the channel is active (the trigger queue below).
+      // GDLM options lab 2 (2026-12-12, 5 of 5 stations as the game): 199 changes nothing for player 1; a 165 in channel 9 / 12
+      // never fired on a level with no channel switch (a press after it jumped; an "on" in channel 12 never turned it back on)
+      if (kind === "options") { if (ENV.GDLM_OPT165 === "0") return; t.ctl = +p["165"] || 0; t.ctl2 = +p["199"] || 0; }
+      // the gravity trigger (2066): the player's gravity times key 148 from then on (GJBaseGameLayer::triggerGravityChange sets
+      // m_gravityMod; PlayerObject::updateJump: gravity = (ball / flying / spider ? 0.9582 : m_gravity) * m_gravityMod, so every
+      // mode but the wave). 138 / 200 = player 1 / 2 only, 201 = the player who fired it (census: 1266 triggers in 131 levels,
+      // 148 on all of them, 0.25-14.3). Player 1 only in the sim. UNCHECKED in GD. GDLM_GRAVTRIG=0 = not modelled (Run 12)
+      // the touch trigger (1595): once fired, every press of the button (and, in hold mode 81, every release) toggles group
+      // 51 -- 82: absent = flip it, 1 = on, 2 = off; hold mode: the press does that, the release the opposite (on <-> off,
+      // a flip flips back). 198: 1 / 2 = player 1 / 2's button only; 89 dual mode = player 1's side only. From the 2.2081
+      // decompile (GJEffectManager::playerButton; its non-hold "toggle" branch reads garbled, a flip assumed). Census: 464
+      // triggers in 136 downloaded levels. UNCHECKED in GD. GDLM_TOUCHTRIG=0 = not modelled (Run 12)
+      // advanced random (2068): key 152 = "group.chance.group.chance...": spawns ONE of them, weighted -- RandTriggerGameObject::
+      // getRandomGroupID: target = round(rand * total), the first whose running sum reaches it. As random 1912: the world's
+      // seed picks (randPick), so the solve is on one branch. UNCHECKED in GD. GDLM_ARANDOM=0 = not modelled (Run 12, Glungus)
+      if (kind === "arandom") { const a = String(p["152"] || "").split(".").map(Number); t.picks = [];
+        for (let k = 0; k + 1 < a.length; k += 2) if (a[k] > 0) t.picks.push([a[k], a[k + 1] || 0]);
+        t.group = t.picks.length ? t.picks[0][0] : 0; }
+      if (kind === "touchreg") { t.tmode = +p["82"] || 0; t.hold = p["81"] === "1"; t.p2only = p["198"] === "2"; t.p1only = p["198"] === "1"; }
+      // GDLM_ROOMS: the count trigger (1611) waits, once fired, for item 80 to reach 77, then activates (56 = 1: on and spawned)
+      // or switches off group 51 (GJBaseGameLayer's count triggers call toggleGroupTriggered); the reverse trigger (1917)
+      // turns the player round (m_speedModType -1: x runs the other way)
+      if (kind === "count") { t.item = +p["80"] || 0; t.count = +p["77"] || 0; t.on = p["56"] === "1"; }
+      if (kind === "coll") t.act = p["56"] === "1";
+      // GDLM_ROOMS: the sequence trigger (3607): key 435 lists group.count pairs; each activation spawns the next group of the
+      // list (a group with count n takes n activations). GLUNGUS's rhythm room: each hit takes the next note off the board
+      if (kind === "seq") { const q = String(p["435"] || "").split(".").map(Number); t.seq = [];
+        for (let i = 0; i + 1 < q.length; i += 2) for (let n = 0; n < Math.max(1, q[i + 1]); n++) t.seq.push(q[i]); }
+      if (kind === "gravmod") { t.gmod = p["148"] !== undefined ? +p["148"] : 1; t.p2only = p["200"] === "1" && p["138"] !== "1"; }
+      if (!t.group && kind !== "pickup" && kind !== "end" && kind !== "options" && kind !== "gravmod" && kind !== "reverse" && kind !== "seq") return;
+      // a touch trigger's box is 30x30 times its scale (32 uniform, 128/129 x/y, as hitboxes): Dash's touch spawns on
+      // its invisible platforms (1268 at y 195, scale y 1.1) were missed by a mini cube standing on the platform (its
+      // centre 24 above, the unscaled limit 15 + 9), so the next platform never rose (2026-11-24)
+      const sc = +p["32"] || 1; t.hw = 15 * (p["128"] !== undefined ? +p["128"] : sc); t.hh = 15 * (p["129"] !== undefined ? +p["129"] : sc);
+      // a turned touch trigger is met by its turned box (TURNTOUCH, touchMet)
+      if (TURNTOUCH && t.touch && (o.rot || 0) % (ENV.GDLM_TURNTOUCH === "skew" ? 90 : 180) && (TURNTOUCH90 || (o.rot || 0) % 90)) { const q = -(o.rot || 0) * Math.PI / 180; t.obb = { cx: o.x, cy: o.y, c: Math.cos(q), s: Math.sin(q), hw: t.hw, hh: t.hh }; }
+      // ...and one on its side by a plain box with its sides swapped, the player's box not turned (Dash 6781)
+      else if (TURNTOUCH && t.touch && ENV.GDLM_TURNTOUCH !== "skew" && (o.rot || 0) % 180) { const h = t.hw; t.hw = t.hh; t.hh = h; }
+      // 87 multi-trigger: a spawn-triggered trigger that may fire again each time it is spawned (else once)
+      t.multi = p["87"] === "1";
+      if (kind === "move") {
+        t.dx = +p["28"] || 0; t.dy = +p["29"] || 0;
+        // 100 move to target: the group moves so that its centre object (group 395; none: the group's own
+        // first object) lands on group 71's object (138: on player 1), measured when it fires; 101 = 1 x only,
+        // 2 y only (keys from the 2.2081 decompile's EffectGameObject save string). 397 "dynamic" (keeps
+        // following a moving target) is not modelled: the target is read once.
+        if (p["100"] === "1") { t.target = +p["71"] || 0; t.tcenter = +p["395"] || 0; t.tmode = +p["101"] || 0; t.tplayer = p["138"] === "1"; }
+        // 58/59 lock to player X/Y: for the duration the group moves with the player (by the player's
+        // own motion since the trigger fired), then stays where that left it (UNCHECKED against the
+        // game; Spire's flipped-cube roof, 2026-11-23). Key 100 (move to target) is not modelled.
+        t.lockX = p["58"] === "1"; t.lockY = p["59"] === "1";
+        t.dur = Math.max(0, p["10"] !== undefined ? +p["10"] : 0.5) * C.TPS;
+        // 141 lock to camera X (camera x follows the player's x: taken as the player's), 143 / 144 = mod X / Y (the group moves
+        // by mod x the motion), duration -1 = locked for good (GLUNGUS's parallax spikes, group 1058 at mod -0.05: GD's probe run
+        // 2026-12-15 died on one 22.3 units left of where it starts after the player went 451 on). 142 (camera Y) not modelled:
+        // the camera's y is not the player's. GDLM_CAMLOCK=0 = off (the old rule: 58 / 59 only, mod 1, duration as given).
+        if (ENV.GDLM_CAMLOCK !== "0") { if (p["141"] === "1") t.lockX = true;
+          t.modX = p["143"] !== undefined ? +p["143"] : 1; t.modY = p["144"] !== undefined ? +p["144"] : 1;
+          if ((t.lockX || t.lockY) && p["10"] !== undefined && +p["10"] < 0) t.lockDur = Infinity; }
+        t.ease = +p["30"] || 0; t.rate = p["85"] !== undefined ? +p["85"] : 2;
+      } else if (kind === "rotate") {
+        // 68 degrees (clockwise) + 69 whole turns, about group 71's object (none: each object about
+        // its own centre); 70 = lock the objects' own rotation
+        t.deg = (+p["68"] || 0) + 360 * (+p["69"] || 0); t.center = +p["71"] || 0; t.lock = p["70"] === "1";
+        // GD makes a rotate's first step 2 ticks after it fires (12-15 order lab, LABS.md: alone, in any object order, by x or by
+        // spawn; a camera rotate / zoom / static camera move on the firing tick); GDLM_ROTLAG=<ticks> overrides
+        t.lag = ROT_LAG;
+        t.dur = Math.max(0, p["10"] !== undefined ? +p["10"] : 0.5) * C.TPS;
+        t.ease = +p["30"] || 0; t.rate = p["85"] !== undefined ? +p["85"] : 2;
+      } else if (kind === "scale") {
+        // scale (2067): 150 / 151 = x / y factors (153 / 154 = divide by them), about group 71's object (none: each object
+        // about its own centre); the factor goes linearly from 1 to it over 10 s, an object's offset from the centre
+        // grows with it, and so does its hitbox (GDLM 82's run, 2026-11-29: x2 in 1 s, x = centre + offset x scale)
+        t.sx = p["150"] !== undefined ? +p["150"] : 1; t.sy = p["151"] !== undefined ? +p["151"] : 1;
+        // GD plays a factor under 0.01 as 0.01: a saw made 0.001 of its size, then divided by 0.01, is a full-size saw again (137750763, t833)
+        if (SCALEMIN) { if (t.sx && Math.abs(t.sx) < 0.01) t.sx = 0.01; if (t.sy && Math.abs(t.sy) < 0.01) t.sy = 0.01; }
+        if (p["153"] === "1" && t.sx) t.sx = 1 / t.sx; if (p["154"] === "1" && t.sy) t.sy = 1 / t.sy;
+        t.center = +p["71"] || 0;
+        t.dur = Math.max(0, p["10"] !== undefined ? +p["10"] : 0.5) * C.TPS;
+        t.ease = +p["30"] || 0; t.rate = p["85"] !== undefined ? +p["85"] : 2;
+      } else if (kind === "follow") {
+        // follow (1347): for its duration the group moves by group 71's own movement since it fired, times
+        // 72 (x) and 73 (y) (default 1). UNCHECKED in the game.
+        t.fgroup = +p["71"] || 0; t.fx = p["72"] !== undefined ? +p["72"] : 1; t.fy = p["73"] !== undefined ? +p["73"] : 1;
+        t.dur = Math.max(0, p["10"] !== undefined ? +p["10"] : 0.5) * C.TPS;
+        if (!t.fgroup) return;
+      } else if (kind === "random") {
+        // random (1912): spawns group 51 with chance 10 (%), else group 71 (keys confirmed by GDLM 82's run, 2026-11-29).
+        // Which one is a branch: the world's seed (w.rseed, default 0) picks it with randPick (lib/vfx.js the same), so a
+        // route is checked against every branch by running it under several seeds (tools/randbranch.js)
+        t.groupB = +p["71"] || 0; t.chance = p["10"] !== undefined ? +p["10"] : 50;
+      } else if (kind === "stop") t.smode = +p["580"] || 0;  // 580: 0 stop, 1 pause, 2 resume (2.2; ASSUMED key)
+      else if (kind === "toggle") t.on = p["56"] === "1";
+      // the toggle orb (1594, a "custom ring"): taken like an orb (a press while touching it, useOrb), it does not move the
+      // player; it toggles group 51 on (56 = 1) or off, and switching it on also SPAWNS it; 504 = spawn only (GD 2.2081
+      // decompile: GJBaseGameLayer::activateCustomRing -> toggleGroupTriggered(group, activate) = toggleGroup + spawnGroup
+      // when activate; RingObject keys 56 / 504). Firework's first part needs it (2026-12-03, DIFFICULTY.md "The Top 1 ladder")
+      else if (kind === "ring") { t.on = p["56"] === "1"; t.spawnOnly = p["504"] === "1"; }
+      // the teleport trigger (3022, GD 2.2): fired (x, touch or spawned) it puts the player on group 51's object, speed kept,
+      // with the teleport options (354 gravity, 345 / 346 force) as the 2902 portal (knowledge/teleport_keys.md). 2026-12-08,
+      // the rated ladder: Dreams (141079854) dies 2.3% in, past a 3022 at x 368 that should have lifted it out of its intro
+      // room. UNCHECKED in GD (a lab: LABS.md). GDLM_TP3022=0 = not modelled (the old sim)
+      else if (kind === "tp") { if (ENV.GDLM_TP3022 === "0") return; t.o = o; }
+      // area move (3006, GD 2.2): while on, each object of group 51 is offset by (1 - ease(r)) x its move, r = its distance
+      // to the centre / 222 length (262: 0 radial, 1 x, 2 y; front / back scaled by 263 / 264, 282 deadzone), 276 inbound
+      // = 1 - r; the move is 218 at angle 231 (0 = down) or, with 241, 237 / 239; 287 relative = away from the centre.
+      // Centre: group 71's object, or 538 -1 P1 / -2 P2 / -3 the camera's centre. A later one with the same 225 effect id
+      // replaces it. Keys and formula from the 2.2081 decompile (EnterEffectObject::getSaveString,
+      // GJBaseGameLayer::processAreaMoveGroupAction); 45 of the 57 rated ladder levels use it. Checked in GD
+      // 2026-12-25 (tools/arealab.js, knowledge/labs/gdlm_area_lab_run1.jsonl.gz).
+      // GDLM_AREA=0 = not modelled
+      else if (kind === "area") {
+        const n = (k, d) => p[k] !== undefined ? +p[k] : d;
+        Object.assign(t, { dist: n("218", 0), ang: n("231", 0), xy: p["241"] === "1", mx: n("237", 0), my: n("239", 0), len: n("222", 0) | 0,
+          off: n("220", 0), offY: n("252", 0), dir: n("262", 0), mf: n("263", 1), mb: n("264", 1), dz: n("282", 0), inb: p["276"] === "1",
+          rel: p["287"] === "1", rfade: n("288", 0), two: p["283"] === "1", eid: n("225", 0), ein: n("242", 0), rin: n("243", 2),
+          eout: n("248", 0), rout: n("249", 2), eo: p["261"] === "1", center: n("71", 0), spec: n("538", 0), delay: (+p["63"] || 0) * C.TPS });
+        // area scale (3008; processAreaTransformGroupAction): the same ratio, each object's scale (its hitbox) times
+        // (s - 1)(1 - ease) + 1, s = 233 in x and 235 in y; no move. UNCHECKED in GD; GDLM_ASCALE=0 = off (2026-12-13)
+        if (id === 3008) { t.ascale = true; t.asx = n("233", 1); t.asy = n("235", 1); }
+        // area turn (3007): the same ratio, each object turned about its own middle by key 270 (1 - ease). WORLDWIDE (145352194) has
+        // three, one on an orb's group. UNCHECKED in GD until the area turn lab runs (LABS.md); GDLM_AROTATE=0 = off (2026-12-25)
+        if (id === 3007) { t.aturn = true; t.deg = n("270", 0); }
+        t.eidk = t.eid ? id + ":" + t.eid : 0;   // an effect id replaces inside its own kind of trigger: UNCHECKED, in the same lab
+      }
+      else t.delay = (+p["63"] || 0) * C.TPS;
+      if (kind === "spawn" && p["441"] === "1" && (SPAWNDELAY || SPAWNORD || ROOMS)) t.ordered = true;
+      // in a turned frame (frameWorld) a move's offset, a lock's axis, a turn's sense and a touch box turn with it
+      if (fx) {
+        const h = HEAD[fx];
+        if (kind === "move") { const dx = t.dx, dy = t.dy; t.dx = dx * h.T[0] + dy * h.T[1]; t.dy = dx * h.U[0] + dy * h.U[1];
+          if (fx >= 2) { const lx = t.lockX; t.lockX = t.lockY; t.lockY = lx; const mx = t.modX; t.modX = t.modY; t.modY = mx; } }
+        if (kind === "rotate" && h.mirror) t.deg = -t.deg;
+        if (fx >= 2 && !(TURNTOUCH && t.touch)) { const hw = t.hw; t.hw = t.hh; t.hh = hw; }   // a touch box is turned by the frame's own turn above (o.rot)
+      }
+      list.push(t);
+    });
+    list.forEach((t, k) => { t.k = k; });
+    const byX = list.filter(t => !t.touch && !t.spawned && t.kind !== "ring").sort((a, b) => a.x - b.x);
+    const touch = list.filter(t => t.touch && !t.spawned && t.kind !== "ring");
+    const byGroup = new Map();  // spawn-triggered triggers, by the groups they are in
+    for (const t of list) if (t.spawned) for (const g of t.groups) { if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(t); }
+    if (REMAP) remapSpawns(objects, list, byGroup);
+    const lock = list.filter(t => t.lockX || t.lockY), follow = list.filter(t => t.kind === "follow"), pf = list.filter(t => t.kind === "pfollow");
+    const T = { list, byX, touch, byGroup, lock: lock.length ? lock : null, follow: follow.length ? follow : null, pf: pf.length ? pf : null,
+      pfHist: pf.reduce((m, t) => Math.max(m, Math.ceil(t.pdly * C.TPS)), 0) };
+    T.afS = list.filter(t => t.kind === "afollow" && t.afS); if (!T.afS.length) T.afS = null;
+    T.afHist = T.afS ? T.afS.reduce((m, t) => Math.max(m, t.afP ? Math.round(t.afS.dly * C.TPS) : 0), 0) : 0;
+    T.af = null; for (const t of list) if (t.kind === "afollow") { if (!T.af) T.af = new Map(); if (!T.af.has(t.group)) T.af.set(t.group, []); T.af.get(t.group).push(t); }
+    T.area = null; for (const t of list) if (t.kind === "area") { if (!T.area) T.area = new Map(); if (!T.area.has(t.group)) T.area.set(t.group, []); T.area.get(t.group).push(t); }
+    T.ringOf = new Map(); for (const t of list) if (t.kind === "ring") T.ringOf.set(t.i, t);   // toggle orbs by object index
+    T.rings = T.ringOf.size > 0;   // a press may switch groups (as a listener does): the solvers' keys carry what is on
+    T.listen = list.some(t => t.kind === "event" || t.kind === "coll");
+    T.cgroups = []; for (const o of objects) if (o.id === 1816) for (const g of groupsOf(o)) T.cgroups.push(g);
+    if (!fx) T.queue = buildQueue(objects, T);
+    return T;
+  }
+  // cocos2d's easings, as GD's move trigger uses them (r = the "easing rate"; the period for elastic)
+  // a natural cubic spline through (xs, ys) (tk::spline's default: second derivative 0 at both ends): returns f(x);
+  // equal xs (a 0 s key) are nudged apart
+  function natSpline(xs0, ys) {
+    const n = xs0.length, xs = xs0.slice(); for (let i = 1; i < n; i++) if (xs[i] <= xs[i - 1]) xs[i] = xs[i - 1] + 1e-6;
+    const h = [], al = [0], l = [1], mu = [0], z = [0], c = new Array(n).fill(0), b = [], d = [];
+    for (let i = 0; i < n - 1; i++) h[i] = xs[i + 1] - xs[i];
+    for (let i = 1; i < n - 1; i++) al[i] = 3 / h[i] * (ys[i + 1] - ys[i]) - 3 / h[i - 1] * (ys[i] - ys[i - 1]);
+    for (let i = 1; i < n - 1; i++) { l[i] = 2 * (xs[i + 1] - xs[i - 1]) - h[i - 1] * mu[i - 1]; mu[i] = h[i] / l[i]; z[i] = (al[i] - h[i - 1] * z[i - 1]) / l[i]; }
+    for (let j = n - 2; j >= 0; j--) { c[j] = z[j] - mu[j] * c[j + 1]; b[j] = (ys[j + 1] - ys[j]) / h[j] - h[j] * (c[j + 1] + 2 * c[j]) / 3; d[j] = (c[j + 1] - c[j]) / (3 * h[j]); }
+    return x => { let j = 0; while (j < n - 2 && x > xs[j + 1]) j++; const u = x - xs[j]; return ys[j] + b[j] * u + c[j] * u * u + d[j] * u * u * u; };
+  }
+  // where a keyframe animation's path puts its group el seconds after it fired: [dx, dy] from the first key
+  function kfOffset(t, el) {
+    const K = t.keys; let i = 0, rem = el, P;
+    while (i < K.length - 1 && (K[i].d <= 0 || rem >= K[i].d)) { if (K[i].d > 0) rem -= K[i].d; i++; }
+    if (i >= K.length - 1) P = [K[K.length - 1].x, K[K.length - 1].y];
+    else { const q = ease(K[i].e, K[i].r, rem / K[i].d);
+      P = t.splX ? [t.splX(K[i].t + q * K[i].d), t.splY(K[i].t + q * K[i].d)] : [K[i].x + (K[i + 1].x - K[i].x) * q, K[i].y + (K[i + 1].y - K[i].y) * q]; }
+    return [(P[0] - K[0].x) * t.xm, (P[1] - K[0].y) * t.ym];
+  }
+  const EXPIN = ENV.GDLM_EXPIN !== "0" ? 0.001 : 0;
+  function ease(type, r, t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return type === 11 ? 1 - EXPIN : 1;
+    const PI = Math.PI;
+    const bo = u => u < 1 / 2.75 ? 7.5625 * u * u : u < 2 / 2.75 ? 7.5625 * (u -= 1.5 / 2.75) * u + 0.75
+      : u < 2.5 / 2.75 ? 7.5625 * (u -= 2.25 / 2.75) * u + 0.9375 : 7.5625 * (u -= 2.625 / 2.75) * u + 0.984375;
+    const per = r > 0 ? r : 0.3, sh = per / 4;
+    switch (type) {
+      case 1: { const u = t * 2; return u < 1 ? 0.5 * Math.pow(u, r) : 1 - 0.5 * Math.pow(2 - u, r); }
+      case 2: return Math.pow(t, r);
+      case 3: return Math.pow(t, 1 / r);
+      case 4: { const u = t * 2 - 1; return u < 0 ? -0.5 * Math.pow(2, 10 * u) * Math.sin((u - sh) * 2 * PI / per)
+                                                 : Math.pow(2, -10 * u) * Math.sin((u - sh) * 2 * PI / per) * 0.5 + 1; }
+      case 5: { const u = t - 1; return -Math.pow(2, 10 * u) * Math.sin((u - sh) * 2 * PI / per); }
+      case 6: return Math.pow(2, -10 * t) * Math.sin((t - sh) * 2 * PI / per) + 1;
+      case 7: return t < 0.5 ? (1 - bo(1 - 2 * t)) * 0.5 : bo(2 * t - 1) * 0.5 + 0.5;
+      case 8: return 1 - bo(1 - t);
+      case 9: return bo(t);
+      case 10: { const u = t * 2; return u < 1 ? 0.5 * Math.pow(2, 10 * (u - 1)) : 0.5 * (2 - Math.pow(2, -10 * (u - 1))); }
+      case 11: return Math.pow(2, 10 * (t - 1)) - EXPIN;
+      case 12: return 1 - Math.pow(2, -10 * t);
+      case 13: return -0.5 * (Math.cos(PI * t) - 1);
+      case 14: return 1 - Math.cos(t * PI / 2);
+      case 15: return Math.sin(t * PI / 2);
+      case 16: { const o = 2.5949095, u = t * 2; return u < 1 ? (u * u * ((o + 1) * u - o)) / 2 : ((u - 2) * (u - 2) * ((o + 1) * (u - 2) + o)) / 2 + 1; }
+      case 17: { const o = 1.70158; return t * t * ((o + 1) * t - o); }
+      case 18: { const o = 1.70158, u = t - 1; return u * u * ((o + 1) * u + o) + 1; }
+      default: return t;
+    }
+  }
+  // A trigger can be live more than once (87 multi-trigger, spawned again): its first firing is keyed k in
+  // s.fired, the n-th repeat "k.n" (s.nfire[k] = repeats so far). keysOf lists them.
+  const keysOf = (s, t) => { const n = (s.nfire && s.nfire[t.k]) || 0, out = [t.k]; for (let i = 1; i <= n; i++) out.push(t.k + "." + i); return out; };
+  const trigOf = (w, k) => w.trig.list[parseInt(k, 10)];
+  // where an object is now (its groups' moves; rotates not included): for move-to-target
+  function objNow(w, s, o) { let x = o.x, y = o.y; for (const g of groupsOf(o)) { const v = groupOffset(w, s, g); x += v[0]; y += v[1]; } return [x, y]; }
+  function targetDelta(w, s, t) {
+    const c = w.groupObj && w.groupObj.get(t.tcenter || t.group), g = w.groupObj && w.groupObj.get(t.target);
+    if (!c || (!g && !t.tplayer)) return [0, 0];
+    const [cx, cy] = objNow(w, s, c), [tx, ty] = t.tplayer ? [s.x, s.y] : objNow(w, s, g);
+    return [t.tmode === 2 ? 0 : tx - cx, t.tmode === 1 ? 0 : ty - cy];
+  }
+  // a random trigger's draw in [0, 1): a hash of the seed, the trigger's object index and its n-th firing (the same in
+  // lib/vfx.js, so the viewer shows the branch the sim takes)
+  // ...but one that has nine chances in ten is taken: that is what GD does nine times in ten (124602136, 2219: 99 to 1, our draw was the 1, a block
+  // came down and switched on a half speed portal the game never had). GDLM_RANDSURE=0 = the draw
+  const RANDSURE = ENV.GDLM_RANDSURE !== "0";
+  function randPick(seed, i, n) {
+    let h = (Math.imul(seed | 0, 0x9E3779B1) ^ Math.imul(i + 1, 0x85EBCA77) ^ Math.imul(n + 1, 0xC2B2AE3D)) >>> 0;
+    h = Math.imul(h ^ (h >>> 16), 0x7FEB352D) >>> 0; h = Math.imul(h ^ (h >>> 15), 0x846CA68B) >>> 0; h = (h ^ (h >>> 16)) >>> 0;
+    return h / 4294967296;
+  }
+  // a spawn's delay is in seconds, not whole ticks: what it spawns acts on the tick the wait is over in, and the part of a tick left
+  // over counts on in the next hop, so a spawn loop of four 0.144425 s waits laps in 138.65 ticks, not 140 (community level 152554545
+  // in GD, 2026-12-25, ticks 46-1375). GDLM_SPAWNCARRY=0 = every hop of a loop rounded up to a whole tick
+  const SPAWNCARRY = ENV.GDLM_SPAWNCARRY !== "0";
+  const ONCEWAIT = ENV.GDLM_ONCEWAIT !== "0";
+  // The record of what has fired, in a level with many triggers: the last firings on top of a shared base, so a tick on which
+  // something fires copies at most 256 of them, not every trigger fired so far (a decorated 4-minute level fires 11,600: 5 s
+  // for one run of its route, 0.8 s with this; a turning tower 50,000: 37 s and 4 GB; PERF.md "What has fired, in two layers").
+  // Reading a key, `in` and for-in see everything; Object.keys and spread see only the last ones, so whoever needs them all goes
+  // through firedAll (JSON does so by itself: a saved state is the plain record). GDLM_FIREDLAYER=0 = always the plain copy.
+  const OWN = Symbol("own"), FIREDLAYER = ENV.GDLM_FIREDLAYER !== "0", LAYER_FROM = 512;
+  const FIRED = Object.defineProperty({}, "toJSON", { value: function () { return firedAll(this); } });
+  function layerFired(f) {
+    const n = f ? f[OWN] : 0;
+    if (n !== undefined && n < 256) { const c = Object.assign(Object.create(f ? Object.getPrototypeOf(f) : FIRED), f); c[OWN] = n; return c; }
+    const c = Object.create(Object.assign(Object.create(FIRED), firedAll(f))); c[OWN] = 0; return c;
+  }
+  // the whole record as one plain object, its keys in the order one plain record would have
+  function firedAll(f) {
+    if (!f || f[OWN] === undefined) return f;
+    const c = Object.assign({}, Object.getPrototypeOf(f), f); delete c[OWN]; return c;
+  }
+  // the lock-to-player moves a state still has to follow: fired, and not over before the earliest tick this record of firings was
+  // asked at (the rest wrote where they ended down then). A dressed level has 155 of them, each looked up on every tick before
+  const LOCKS = new WeakMap();
+  function locksOf(T, s) {
+    let c = LOCKS.get(s.fired);
+    if (!c || c.T !== T || c.tick > s.tick) { c = { T, tick: s.tick, list: T.lock.filter(t => s.fired[t.k] + t.dur + 1 > s.tick) }; LOCKS.set(s.fired, c); }
+    return c.list;
+  }
+  // fire what the player has reached this tick (s.fired: key -> the tick it acts from; s.off: group ->
+  // toggled off; all copied on write, so states can share them)
+  // GDLM_TURNTOUCH: a touch trigger turned off the grid fires when its turned box and the player's turned box meet, like an orb
+  // (152803582 in GD: a long 901 at -27 degrees fired 10 ticks after the box round it was entered). =0: the upright box
+  const TURNTOUCH = ENV.GDLM_TURNTOUCH !== "0"; const TURNTOUCH90 = ENV.GDLM_TURNTOUCH === "box90" || ENV.GDLM_TURNTOUCH === "flat";
+  const touchMet = (t, s, k) => t.obb ? obbHit2(t, s.x, s.y, k, s.mode === "wave" || ENV.GDLM_TURNTOUCH === "flat" ? 0 : s.rot) : Math.abs(t.x - s.x) < t.hw + k && Math.abs(t.y - s.y) < t.hh + k;
+  function fireTriggers(w, s, inp) {
+    const T = w.trig;
+    if (!T || (!T.list.length && !(w.base || w).trig.queue)) return;
+    const GONLY = !!(w.base || w).playOnly;
+    let fired = null;
+    const cow = name => { s[name] = Object.assign({}, s[name]); };
+    // a trigger in a group a toggle switched off does not fire when passed, touched or spawned (GDLM 104 v2 in GD: a 1912
+    // random's spawn-only link in an off group did nothing; RANDOM_LAYOUTS.md)
+    const offT = t => !!(s.off && t.groups.some(g => s.off[g]));
+    const fire = (t, tick, depth) => {
+      if ((depth || 0) > 40 || ((GAMEONLY || GONLY) && !t.live)) return;
+      // GDLM_ROOMS: a delayed trigger is checked against the groups switched off when its time comes, not when it was spawned
+      // (GLUNGUS's fishing: the toggle that arms the lose spike sits in group 140, off at the spawn and switched on 1.5 s later)
+      if (depth && offT(t) && !(ROOMS && tick > s.tick && INSTANT.has(t.kind))) return;
+      // the ones that act in one tick wait for a spawn's delay in s.pend: they acted the moment the spawn was read (a level's
+      // delayed end cleared it on tick 12, skydive lab 2026-12-23). GDLM_ONCEWAIT=0 = the old rule
+      const late = SPAWNCARRY ? tick >= s.tick + 0.9999 : tick > s.tick;
+      if (late && ONCEWAIT && (t.kind === "end" || t.kind === "tp" || t.kind === "options" || t.kind === "gravmod")) { s.pend = (s.pend || []).concat([[tick, t.k]]); return; }
+      if (!fired) fired = FIREDLAYER && T.list.length >= LAYER_FROM ? layerFired(s.fired) : Object.assign({}, firedAll(s.fired));
+      // a delayed spawn's instant triggers wait for their tick (GDLM_ROOMS); a non-multi one waits once
+      if (ROOMS && late && INSTANT.has(t.kind)) {
+        if (fired[t.k] !== undefined && !t.multi) return;
+        if (!t.multi && s.pend && s.pend.some(p => p[1] === t.k)) return;
+        s.pend = (s.pend || []).concat([[tick, t.k, 1]]); return;
+      }
+      let key = t.k;
+      if (fired[t.k] !== undefined) {
+        if (!t.multi) return;
+        // a repeat that acts later waits in s.pend for its tick (spawn loops would run away otherwise)
+        if (late) { s.pend = (s.pend || []).concat([[tick, t.k]]); return; }
+        const n = (s.nfire && s.nfire[t.k]) || 0;
+        // a cap against runaway spawn loops; a listener's spawns (a press, a collision) come from the player, not a loop, so
+        // their level gets a far higher one (a ship part's hover fires the laser hundreds of times: GDLM 95, STORYFIGHT.md)
+        if (n >= (T.listen ? 4096 : 64) || fired[n ? t.k + "." + n : t.k] === (SPAWNCARRY ? Math.floor(tick + 1e-4) : tick)) return;   // the same tick twice is one firing
+        cow("nfire"); s.nfire[t.k] = n + 1; key = t.k + "." + (n + 1);
+      }
+      fired[key] = SPAWNCARRY ? Math.floor(tick + 1e-4) : tick; if (fired[OWN] !== undefined) fired[OWN]++;
+      if (FIRETRACE && s.tick >= FIRETRACE[0] && s.tick <= FIRETRACE[1]) console.error("fire", s.tick, tick, "d" + (depth || 0), t.kind, t.o ? t.o.id : "", t.x, t.y !== undefined ? t.y : "", "g" + t.group, "in", t.groups.join("."), "p", s.x.toFixed(0), s.y.toFixed(0));
+      if (t.target !== undefined) { cow("tgt"); s.tgt[key] = targetDelta(w, s, t); }
+      // GDLM_ROOMS: a touch trigger that fires LISTENS from then on, whatever happens to its groups after (GJEffectManager keeps a
+      // TouchToggleAction until a stop trigger on one of the trigger's groups ends it); every listener acts on a press, oldest first
+      // (glungus_rooms.md #13: the fishing catch fires the miss listener too, and the catch, registered later, has the last word)
+      if (ROOMS && t.kind === "touchreg") s.tlis = (s.tlis || []).filter(k => k !== t.k).concat([t.k]);
+      if (ROOMS && t.kind === "stop" && s.tlis && t.smode !== 1 && t.smode !== 2) s.tlis = s.tlis.filter(k => !T.list[k].groups.includes(t.group));
+      if (t.kind === "stop") for (const u of T.list) if (u.groups.includes(t.group)) for (const uk of keysOf(s, u)) {
+        if (fired[uk] === undefined || fired[uk] > tick) continue;
+        if (t.smode === 1) { if (!(s.paused && s.paused[uk] !== undefined)) { cow("paused"); s.paused[uk] = tick; } }
+        else if (t.smode === 2) { if (s.paused && s.paused[uk] !== undefined) { cow("psum"); s.psum[uk] = (s.psum[uk] || 0) + tick - s.paused[uk]; cow("paused"); delete s.paused[uk]; } }
+        else { cow("stopped"); if (s.stopped[uk] === undefined) s.stopped[uk] = tick; }
+      }
+      // a toggle acts at once in GD: a trigger it switches off later in the same spawn chain does not fire (GLUNGUS hub)
+      if (t.kind === "toggle" && (SPAWNORD || ROOMS) && tick <= s.tick) { cow("off"); s.off[t.group] = !t.on; }
+      if (t.kind === "pickup") { cow("it"); s.it[t.item] = t.override ? t.count : (s.it[t.item] || 0) + t.count; }
+      if (t.kind === "reverse") s.dir = -(s.dir || 1);
+      if (t.kind === "seq") { const i = (s.seqI && s.seqI[t.k]) || 0;
+        if (i < t.seq.length) { s.seqI = Object.assign({}, s.seqI); s.seqI[t.k] = i + 1; for (const u of T.byGroup.get(t.seq[i]) || []) fire(u, tick, (depth || 0) + 1); } }
+      if (t.kind === "count" && !(s.cnt && s.cnt.includes(t.k))) s.cnt = (s.cnt || []).concat([t.k]);
+      if (t.kind === "icount") {
+        const v = (s.it && s.it[t.item]) || 0;
+        if (t.cmp === 1 ? v > t.count : t.cmp === 2 ? v < t.count : v === t.count) { cow("off"); s.off[t.group] = !t.on; }
+      }
+      // 441 "spawn ordered" (GD 2.2): the group's triggers act in x order (then y), not the file's (GLUNGUS run 11's hub room)
+      // 441 "spawn ordered" with GDLM_ROOMS: GJBaseGameLayer::spawnObjectsInOrder (2.2081 decompile) -- each trigger of the
+      // group waits (its x - the first one's x) / 311.580109 s after the spawn, as if passed at 1x speed (GLUNGUS's rooms
+      // are scripted this way: the room's whole minigame and its exit live in one ordered spawn)
+      // GDLM_ROOMS: spawning a group that is switched off does nothing (GJBaseGameLayer::spawnGroup; glungus_rooms.md #15)
+      if (t.kind === "spawn" && !(ROOMS && s.off && s.off[t.group])) { let us = T.byGroup.get(t.group) || [];
+        if (t.ordered) { if (!t.ord) t.ord = us.slice().sort((a, b) => a.x - b.x || b.y - a.y); us = t.ord; }
+        const x0 = t.ordered && us.length ? us[0].x : 0;
+        for (const u of us) fire(u, tick + t.delay + (t.ordered && (SPAWNDELAY || ROOMS) ? (SPAWNDELAY ? (u.x - x0) / 311.580109 * C.TPS : Math.round((u.x - x0) / 311.580109 * C.TPS)) : 0), (depth || 0) + 1); }
+      if (t.kind === "iedit" && (t.tm || 1) === 1 && t.tid > 0) {
+        const val = (m, id) => m === 1 ? ((s.it && s.it[id]) || 0) : m === 4 ? tick / C.TPS : m === 5 ? +(ENV.GDLM_ATTEMPT || 2) : 0;
+        const op = (a, b, o) => o === 1 ? a + b : o === 2 ? a - b : o === 3 ? a * b : o === 4 ? (b === 0 ? 0 : a / b) : 0;
+        const rd = (v, r) => r === 1 ? Math.round(v) : r === 2 ? Math.floor(v) : r === 3 ? Math.ceil(v) : v;
+        const u1 = !!t.m1 && (t.item > 0 || t.m1 === 3 || t.m1 === 4), u2 = !!t.m2 && (t.item2 > 0 || t.m2 === 3 || t.m2 === 4);
+        let base = val(t.m1, t.item); if (u1 && u2) base = op(base, val(t.m2, t.item2), t.r2 > 0 ? t.r2 : 1);
+        let v = u1 || u2 ? op(base, t.mod1, t.r3 > 2 ? t.r3 : 3) : t.mod1;
+        v = rd(v, t.rd1); if (t.r1) v = op((s.it && s.it[t.tid]) || 0, v, t.r1); v = rd(v, t.rd2);
+        cow("it"); s.it[t.tid] = Math.trunc(v);
+      }
+      if (t.kind === "icmp") {
+        const val = (m, id) => m === 1 ? ((s.it && s.it[id]) || 0) : m === 4 ? tick / C.TPS : m === 5 ? +(ENV.GDLM_ATTEMPT || 2) : 0;
+        const op = (a, b, o) => o === 1 ? a + b : o === 2 ? a - b : o === 3 ? a * b : o === 4 ? (b === 0 ? 0 : a / b) : 0;
+        const rd = (v, r) => r === 1 ? Math.round(v) : r === 2 ? Math.floor(v) : r === 3 ? Math.ceil(v) : v;
+        let lhs = rd(op(val(Math.max(1, t.m1), t.item), t.mod1, t.r1 > 0 ? t.r1 : 3), t.rd1);
+        let rhs = t.m2 && (t.item2 > 0 || t.m2 === 3 || t.m2 === 4) ? op(val(t.m2, t.item2), t.mod2, t.r2 > 0 ? t.r2 : 3) : t.mod2;
+        rhs = rd(rhs, t.rd2);
+        const d = lhs - rhs, e = t.tol, ok = t.r3 === 1 ? d + e > 0 : t.r3 === 2 ? d + e >= 0 : t.r3 === 3 ? d - e < 0 : t.r3 === 4 ? d - e <= 0 : t.r3 === 5 ? Math.abs(d) > e : Math.abs(d) <= e;
+        const g = ok ? t.sg1 : t.sg2;
+        if (g) for (const u of T.byGroup.get(g) || []) fire(u, tick, (depth || 0) + 1);
+      }
+      if (t.kind === "end" && !s.dead) s.done = true;
+      if (t.kind === "options") { if (t.ctl || !CTL2) s.noCtl = t.ctl > 0; if (t.ctl2 && CTL2) s.noCtl2 = t.ctl2 > 0; }
+      if (t.kind === "gravmod" && !t.p2only) s.gmod = t.gmod;
+      if (t.kind === "tp") {
+        const B = w.base || w;
+        if (!B.tpTargets) { B.tpTargets = new Map(); for (const o of B.objects) for (const q of groupsOf(o)) if (!B.tpTargets.has(q) && o.id !== 2902) B.tpTargets.set(q, o); }
+        const tg = B.tpTargets.get(t.group);
+        if (tg) { const [ox, oy] = objNow(w, s, tg), [tu, tv] = s.hd ? toF(s.hd, ox, oy) : [ox, oy];
+          const px0 = s.x, py0 = s.y; s.x = tu; s.y = tv; tpIgnore(s, t.o, px0, py0); s.grounded = false; s.onSlope = false; s.act = "teleport trigger"; s.tpd = (s.tpd || 0) + 1; teleportOptions(s, t.o, false, tg);
+          // GDLM_ROOMS: player 1 teleported out of the dual band leaves it (player 2 keeps it: lib/dual.js setBand)
+          if (ROOMS && s.dualBand && (tv < s.floorY - 60 || tv > s.ceilY + 60)) { s.floorY = 0; s.ceilY = Infinity; s.split = true; }
+          if (ENV.GDLM_TPTRACE) console.error("tp", tick, "from", t.o.x, t.o.y, "to group", t.group, "->", +tu.toFixed(1), +tv.toFixed(1), "depth", depth || 0); }
+      }
+      if (t.kind === "ring") { if (!t.spawnOnly) { cow("off"); s.off[t.group] = !t.on; }
+        if (t.on || t.spawnOnly) for (const u of T.byGroup.get(t.group) || []) fire(u, tick, (depth || 0) + 1); }
+      if ((t.kind === "event" || t.kind === "coll") && !(s.lis && s.lis.includes(t.k))) s.lis = (s.lis || []).concat([t.k]);
+      if (t.kind === "arandom") {
+        const tot = t.picks.reduce((a, q) => a + q[1], 0);
+        const sure = RANDSURE && t.picks.find(q => q[1] >= 0.9 * tot);
+        if (tot > 0) { const target = Math.round(randPick((w.base || w).rseed || 0, t.i, key === t.k ? 0 : +String(key).split(".")[1]) * tot); let acc = 0, g = sure ? sure[0] : 0;
+          if (!sure) for (const [pg, c] of t.picks) { acc += c; if (target <= acc) { g = pg; break; } }
+          for (const u of T.byGroup.get(g) || []) fire(u, tick, (depth || 0) + 1); }
+      }
+      if (t.kind === "random") {
+        const n = key === t.k ? 0 : +String(key).split(".")[1];
+        const g = randPick((w.base || w).rseed || 0, t.i, n) * 100 < t.chance ? t.group : t.groupB;
+        for (const u of T.byGroup.get(g) || []) fire(u, tick, (depth || 0) + 1);
+      }
+    };
+    // repeats whose tick has come
+    const pe = SPAWNCARRY ? s.tick + 0.9999 : s.tick;   // a wait of 34.66 ticks is over on the 34th, the .66 counts on in what it spawns
+    if (s.pend && s.pend.length && s.pend.some(p => p[0] < pe || p[0] === s.tick)) {
+      const due = s.pend.filter(p => p[0] < pe || p[0] === s.tick).sort((a, b) => a[0] - b[0]);
+      s.pend = s.pend.filter(p => !(p[0] < pe || p[0] === s.tick));
+      for (const d of due) fire(T.list[d[1]], SPAWNCARRY ? Math.max(d[0], s.tick) : s.tick, d[2] || 0);
+    }
+    const Q = (w.base || w).trig.queue;
+    if (Q) walkQueue(Q, T, s, fire, offT);
+    else while ((s.tp || 0) < T.byX.length && T.byX[s.tp || 0].x <= s.x) { const t = T.byX[s.tp || 0]; if (!offT(t)) fire(t, s.tick); s.tp = (s.tp || 0) + 1; }
+    if (T.touch.length) {
+      const k = halfOf(s);
+      for (const t of T.touch) if (t.kind !== "reverse" && (!s.fired || s.fired[t.k] === undefined) && !offT(t) && (touchMet(t, s, k) || s.bumpY !== undefined && touchMet(t, { x: s.x, y: s.bumpY, mode: s.mode, rot: s.rot }, k))) fire(t, s.tick);
+      if (s.bumpY !== undefined) s.bumpY = undefined;
+      // GDLM_ROOMS: a reverse trigger (1917) turns the player each time the player's box comes to touch it (a rising edge, so
+      // it fires again only after the player has left it). GLUNGUS's rooms stand thin ones (x scale 0.24-0.39) on each side of
+      // the spot, 31 apart: the player turns at each and stays put (GD: x 16995.00 / 16996.05 in the hockey room, every tick)
+      if (ROOMS) { if (T.revs === undefined) T.revs = T.touch.filter(t => t.kind === "reverse");
+        for (const t of T.revs) { const inside = !offT(t) && Math.abs(t.x - s.x) < t.hw + k && Math.abs(t.y - s.y) < t.hh + k, was = !!(s.rin && s.rin[t.k]);
+          if (inside !== was) { s.rin = Object.assign({}, s.rin); s.rin[t.k] = inside; if (inside) fire(t, s.tick); } }
+        // a touch-activated rotate gameplay (2900, 11 = 1; the x-walk queue leaves them out): GLUNGUS's Chapter 2 starts with
+        // one (166 down, 167 right) on the teleport landing after the rooms, where the reverse walls left the player going
+        // either way. GUESS (unchecked in GD; the decompile has no body for PlayerObject::rotateGameplay): it turns the frame
+        // and sets the travel to its own direction, so a reverse from before is gone (s.dir = 1; the frame carries it)
+        if (T.queue && T.queue.rots) for (const r of T.queue.rots) if (r.touch && !(s.rin && s.rin["r" + r.i]) &&
+            Math.abs(r.x - s.x) < 15 + k && Math.abs(r.y - s.y) < 15 + k) {
+          s.rin = Object.assign({}, s.rin); s.rin["r" + r.i] = true;
+          if ((s.hd || 0) !== r.hd) rotateGameplay(s, r); s.dir = 1; } }
+    }
+    // GDLM_ROOMS (glungus_rooms.md #8, #9): touch triggers see player 1's and player 2's buttons apart (198 = 1 / 2; none =
+    // both) whatever the controls lock, and an activation also spawns the group (toggleGroupTriggered); count triggers
+    // (1611) act when their item reaches the count
+    const actG = (g, on) => { s.off = Object.assign({}, s.off); s.off[g] = !on;
+      if (on) for (const u of T.byGroup.get(g) || []) fire(u, s.tick, 1); };
+    if (ROOMS && inp && s.tlis) {
+      const chans = [[!!inp.press, !!s.tHeld && !inp.held, 1], [!!inp.p2press, !!s.tHeld2 && !inp.p2held, 2]];
+      s.tHeld = !!inp.held; s.tHeld2 = !!inp.p2held;
+      for (const [down, up, who] of chans) if (down || up) for (const k of s.tlis) { const t = T.list[k];
+        if (up && !t.hold) continue;
+        if ((t.p1only && who !== 1) || (t.p2only && who !== 2)) continue;
+        const was = !(s.off && s.off[t.group]);
+        let on = t.hold ? (t.tmode === 1 ? down : t.tmode === 2 ? !down : !was) : (t.tmode === 1 ? true : t.tmode === 2 ? false : !was);
+        actG(t.group, on);
+      }
+    }
+    if (ROOMS && s.cnt && s.it) for (const k of s.cnt) { const t = T.list[k];
+      if ((s.it[t.item] || 0) === t.count && !(s.cntDone && s.cntDone[k])) { s.cntDone = Object.assign({}, s.cntDone); s.cntDone[k] = true; actG(t.group, t.on); } }
+    // listeners: a press / release event or a collision starting (ending) spawns their group (STORYFIGHT.md)
+    if (T.listen && s.lis) {
+      const spawnG = (g, why) => { s.slog = (s.slog || []).concat([[s.tick, g, why]]);
+        for (const u of T.byGroup.get(g) || []) fire(u, s.tick, 1); };
+      for (const k of s.lis) {
+        const t = T.list[k];
+        if (offT(t)) continue;
+        if (t.kind === "event") {
+          const ev = inp ? (inp.press ? 69 : (!inp.held && s.wasHeld) ? 70 : 0) : 0;
+          if (ev && t.events.has(ev)) spawnG(t.group, "event");
+        } else {
+          const now = collNow(w, s, t), was = !!(s.cin && s.cin[k]);
+          if (now !== was) { s.cin = Object.assign({}, s.cin); s.cin[k] = now;
+            if (now !== t.cexit) { if (ROOMS) { s.slog = (s.slog || []).concat([[s.tick, t.group, "coll"]]); actG(t.group, t.act); } else spawnG(t.group, "coll"); } }
+        }
+      }
+    }
+    if (inp) s.wasHeld = !!inp.held;
+    if (fired) s.fired = fired;
+    // lock-to-player moves: where the player was when it started, and when its time ran out
+    if (s.fired && T.lock) for (const t of locksOf(T, s)) {
+      const f = s.fired[t.k];
+      if (f === undefined || f > s.tick) continue;
+      const L = s.lockAt && s.lockAt[t.k];
+      const over = s.tick - f >= (t.lockDur !== undefined ? t.lockDur : t.dur) || (s.stopped && s.stopped[t.k] !== undefined);
+      if (!L || (over && L.length < 4)) {
+        s.lockAt = Object.assign({}, s.lockAt);
+        s.lockAt[t.k] = L ? [L[0], L[1], s.x, s.y] : (over ? [s.x, s.y, s.x, s.y] : [s.x, s.y]);
+      }
+    }
+    // follow player y: the group's y offset, stepped toward the player's (delayed) y every tick it runs
+    if (T.pf) {
+      if (T.pfHist) { s.yh = (s.yh || []).concat([s.y]); if (s.yh.length > T.pfHist + 1) s.yh = s.yh.slice(-T.pfHist - 1); }
+      if (s.fired) for (const t of T.pf) for (const k of keysOf(s, t)) {
+        const f = s.fired[k];
+        if (f === undefined || f > s.tick || s.tick - f >= t.dur || (s.stopped && s.stopped[k] !== undefined)) continue;
+        const B = w.base || w; if (!B.pfY) B.pfY = new Map();
+        if (!B.pfY.has(t.group)) { const o = B.objects.find(q => groupsOf(q).includes(t.group)); B.pfY.set(t.group, o ? o.y : null); }
+        const y0 = B.pfY.get(t.group); if (y0 === null) continue;
+        const dy0 = (s.pf && s.pf[k]) || 0, back = Math.ceil(t.pdly * C.TPS);
+        const py = back && s.yh ? s.yh[Math.max(0, s.yh.length - 1 - back)] : s.y;
+        let d = Math.min(1, Math.max(0, 0.25 * t.pspd)) * (py + t.poff - (y0 + dy0));
+        if (t.pmax > 0) d = Math.max(-0.25 * t.pmax, Math.min(0.25 * t.pmax, d));
+        if (d) { s.pf = Object.assign({}, s.pf); s.pf[k] = dy0 + d; }
+      }
+    }
+    // advanced follow in its stepped forms (see the 3016 parse): each running one moves its group's offset by a velocity
+    if (T.afS) {
+      if (T.afHist) { s.ph = (s.ph || []).concat([[s.x, s.y]]); if (s.ph.length > T.afHist + 1) s.ph = s.ph.slice(-T.afHist - 1); }
+      if (s.fired) for (const t of T.afS) for (const k of keysOf(s, t)) {
+        const f = s.fired[k];
+        if (f === undefined || f >= s.tick || (s.stopped && s.stopped[k] !== undefined)) continue;
+        stepAfollow(w, s, t, k);
+      }
+    }
+    // follows: where the followed group was when it started, and when its time ran out
+    if (s.fired && T.follow) for (const t of T.follow) for (const k of keysOf(s, t)) {
+      const f = s.fired[k];
+      if (f === undefined || f > s.tick) continue;
+      const F = s.fol && s.fol[k];
+      const over = s.tick - f >= (t.lockDur !== undefined ? t.lockDur : t.dur) || (s.stopped && s.stopped[k] !== undefined);
+      if (!F || (over && F.length < 4)) {
+        const cur = leadOff(w, s, t.fgroup);
+        cow("fol"); s.fol[k] = F ? [F[0], F[1], cur[0], cur[1]] : (over ? [cur[0], cur[1], cur[0], cur[1]] : [cur[0], cur[1]]);
+      }
+    }
+    // toggles act when their tick comes (a spawned one may wait for a delay); a level with no toggle skips the walk
+    // over every fired trigger (a decorated level fires hundreds: it was ~10% of a window measure)
+    // Only the toggles are looked at (2026-11-29, PERF.md: walking every fired key each tick was ~45% of a decorated
+    // level's make). For-in visits integer keys in ascending order, the toggles' list order, so the result is the same;
+    // a toggle fired again (key "k.n") keeps the old full walk, whose order also covers those keys.
+    if (T.hasToggle === undefined) { T.toggles = T.list.filter(t => t.kind === "toggle" && (t.live || !(w.base || w).playOnly)); T.hasToggle = T.toggles.length > 0; }
+    const act = (k, t) => { if (s.fired[k] <= s.tick && !(s.offDone && s.offDone[k])) {
+        s.off = Object.assign({}, s.off); s.off[t.group] = !t.on;
+        s.offDone = Object.assign({}, s.offDone); s.offDone[k] = true; } };
+    if (s.fired && T.hasToggle && T.listen) {
+      // a level with listeners fires toggles hundreds of times (every press toggles the laser on and off): each toggle's
+      // firings are applied in order from s.tnext (the first one not applied yet), so a tick costs the toggles, not every
+      // firing so far; the due ones of all toggles in the order they fired
+      let due = null, tn = null;
+      for (const t of T.toggles) {
+        const n = (s.nfire && s.nfire[t.k]) || 0; let i = (s.tnext && s.tnext[t.k]) || 0;
+        for (; i <= n; i++) { const key = i ? t.k + "." + i : t.k, f = s.fired[key];
+          if (f === undefined || f > s.tick) break;
+          if (!(i === 0 && s.offDone && s.offDone[key])) (due || (due = [])).push([f, t.k, i, t]); }
+        if (i !== ((s.tnext && s.tnext[t.k]) || 0)) { if (!tn) tn = Object.assign({}, s.tnext); tn[t.k] = i; }
+      }
+      if (tn) s.tnext = tn;
+      if (due) { due.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]); s.off = Object.assign({}, s.off);
+        for (const [, k, i, t] of due) { s.off[t.group] = !t.on; if (i === 0) { s.offDone = Object.assign({}, s.offDone); s.offDone[k] = true; } } }
+    } else if (s.fired && T.hasToggle) {
+      if (s.nfire && T.toggles.some(t => s.nfire[t.k])) { for (const k in firedAll(s.fired)) { const t = trigOf(w, k); if (t.kind === "toggle") act(k, t); } }
+      else for (const t of T.toggles) if (s.fired[t.k] !== undefined) act(t.k, t);
+    }
+    // touch triggers (1595, see readTriggers): the fired ones act on this tick's press / release
+    if (T.hasTouch === undefined) { T.touches = T.list.filter(t => t.kind === "touchreg" && !t.p2only); T.hasTouch = T.touches.length > 0; }
+    if (T.hasTouch && s.fired && inp && !ROOMS) {
+      const rel = !!s.tHeld && !inp.held; s.tHeld = !!inp.held;
+      if (inp.press || rel) for (const t of T.touches) {
+        if (s.fired[t.k] === undefined || s.fired[t.k] > s.tick || (rel && !t.hold)) continue;
+        const was = !!(s.off && s.off[t.group]);
+        let off = t.tmode === 1 ? false : t.tmode === 2 ? true : !was;
+        if (rel) off = t.tmode === 0 ? !was : !off;
+        if (off !== was) { s.off = Object.assign({}, s.off); s.off[t.group] = off; }
+      }
+    }
+  }
+  // collision blocks (1816) with block id 80, where they are now: [x0, x1, y0, y1] (30 x scale; toggled-off ones left out)
+  function cBoxes(w, s, id) {
+    const b = w.base || w;
+    if (!b.cblk) { b.cblk = new Map(); for (const o of b.objects) if (o.id === 1816) {
+      const p = o.props || {}, sc = +p["32"] || 1, k = +p["80"] || 0;
+      const e = { o, groups: groupsOf(o), hw: 15 * (p["128"] !== undefined ? +p["128"] : sc), hh: 15 * (p["129"] !== undefined ? +p["129"] : sc) };
+      e.rots = b.trig.list.filter(t => (t.kind === "rotate" || t.kind === "scale") && e.groups.includes(t.group)); if (!e.rots.length) e.rots = null;
+      if (!b.cblk.has(k)) b.cblk.set(k, []); b.cblk.get(k).push(e); } }
+    const out = [], cache = poseCache(b, s);
+    for (const e of b.cblk.get(id) || []) {
+      if (s.off && e.groups.some(g => s.off[g])) continue;
+      const [x, y] = poseOf(b, s, e.o, e.groups, e.rots, cache);
+      out.push([x - e.hw, x + e.hw, y - e.hh, y + e.hh]);
+    }
+    return out;
+  }
+  function collNow(w, s, t) {
+    const B = cBoxes(w, s, t.cb);
+    if (!B.length) return false;
+    let A;
+    if (t.cp1) { const k = halfOf(s); A = [[s.x - k, s.x + k, s.y - k, s.y + k]]; } else A = cBoxes(w, s, t.ca);
+    for (const a of A) for (const c of B) if (a[0] < c[1] && c[0] < a[1] && a[2] < c[3] && c[2] < a[3]) return true;
+    return false;
+  }
+  // how far through its action a firing (key k) is (null: not started); a stop freezes it, a pause holds it
+  // until a resume (the time paused does not count)
+  function progress(s, t, k) {
+    if (k === undefined) k = t.k;
+    const f = s.fired && s.fired[k];
+    if (f === undefined || f > s.tick) return null;
+    let now = s.tick;
+    if (s.stopped && s.stopped[k] !== undefined) now = Math.min(now, s.stopped[k]);
+    if (s.paused && s.paused[k] !== undefined) now = Math.min(now, s.paused[k]);
+    // under a time warp a trigger's clock runs at the warp too (GDLM 82: a 1 s move took 2 s at 0.5; PHYSICS.md)
+    const el = (s.wseg ? wclk(s, now) - wclk(s, f) : now - f) - ((s.psum && s.psum[k]) || 0) - (t.lag || 0);
+    if (el < 0) return 0;
+    return t.dur > 0 ? ease(t.ease, t.rate, el / t.dur) : 1;
+  }
+  // the warped clock at tick t: segments [tick, clock, warp] start where the warp changes (s.wseg, only in warp levels)
+  function wclk(s, t) {
+    const W = s.wseg; let i = W.length - 1;
+    while (i > 0 && W[i][0] > t) i--;
+    return W[i][1] + (t - W[i][0]) * (t >= W[i][0] ? W[i][2] : 1);
+  }
+  // where a group is now: the sum of the moves (and follows) on it that have started
+  // the move / follow triggers on each group, per trigger list: groupOffset walked every fired key (hundreds in a dressed
+  // level: colours, effects, moments) for every group on every step -- 55% of a judge report's time (PERF.md 2026-11-30).
+  // A group none of whose triggers can fire twice (no t.multi) only ever has integer keys, which an object lists in
+  // ascending order, so walking its own triggers in ascending order adds the moves up in the same order as before.
+  const GMOVES = new WeakMap();
+  function movesOf(w, g) {
+    const L = w.trig && w.trig.list; if (!L) return null;
+    let m = GMOVES.get(L);
+    if (!m) { m = new Map(); L.forEach((t, i) => { if (t.kind !== "move" && t.kind !== "follow" && t.kind !== "pfollow" && t.kind !== "kfanim") return;
+        const e = m.get(t.group) || { ks: [], multi: false }; e.ks.push(i); if (t.multi) e.multi = true; m.set(t.group, e); });
+      GMOVES.set(L, m); }
+    return m.get(g) || { ks: [], multi: false };
+  }
+  function groupOffset(w, s, g, depth) {
+    let dx = 0, dy = 0;
+    if (!s.fired) return [dx, dy];
+    const mv = movesOf(w, g);
+    if (mv && !mv.multi) { if (!mv.ks.length) return [dx, dy]; }
+    // this group's own firings only: the first ones by trigger, then the repeats ("k.n") in the order they fired. Walking the whole
+    // record instead cost Dash 2-4 ms a tick near its end (2026-12-25)
+    const keys = mv ? mv.ks.filter(i => s.fired[i] !== undefined).map(String) : Object.keys(firedAll(s.fired));
+    if (mv && mv.multi && s.nfire) {
+      const again = [];
+      for (const i of mv.ks) for (let n = 1; n <= (s.nfire[i] || 0); n++) if (s.fired[i + "." + n] !== undefined) again.push(i + "." + n);
+      if (again.length > 1) again.sort((p, q) => s.fired[p] - s.fired[q]);
+      keys.push(...again);
+    }
+    for (const k of keys) {
+      const t = trigOf(w, k);
+      if (t.group !== g) continue;
+      if (t.kind === "follow") {
+        if ((depth || 0) > 4) continue;
+        const F = s.fol && s.fol[k];
+        if (!F) continue;
+        const cur = F.length > 2 ? [F[2], F[3]] : leadOff(w, s, t.fgroup, (depth || 0) + 1);
+        dx += t.fx * (cur[0] - F[0]); dy += t.fy * (cur[1] - F[1]);
+        continue;
+      }
+      if (t.kind === "pfollow") { const P = s.pf && s.pf[k]; if (P) dy += P; continue; }
+      if (t.kind === "kfanim") { const f = s.fired[k]; if (f === undefined || f > s.tick) continue;
+        let now = s.tick; if (s.stopped && s.stopped[k] !== undefined) now = Math.min(now, s.stopped[k]); if (s.paused && s.paused[k] !== undefined) now = Math.min(now, s.paused[k]);
+        const el = (s.wseg ? wclk(s, now) - wclk(s, f) : now - f) - ((s.psum && s.psum[k]) || 0), O2 = kfOffset(t, el / C.TPS);
+        dx += O2[0]; dy += O2[1]; continue; }
+      if (t.kind !== "move") continue;
+      const e = progress(s, t, k);
+      if (e === null) continue;
+      const d = t.target !== undefined ? (s.tgt && s.tgt[k]) || [0, 0] : [t.dx, t.dy];
+      dx += d[0] * e; dy += d[1] * e;
+      if ((t.lockX || t.lockY) && String(k) === String(t.k)) {
+        const L = s.lockAt && s.lockAt[t.k];
+        if (L) { if (L.length <= 2) PDEP = true; const ex = L.length > 2 ? L[2] : s.x, ey = L.length > 2 ? L[3] : s.y;
+          if (t.lockX) dx += (ex - L[0]) * (t.modX !== undefined ? t.modX : 1); if (t.lockY) dy += (ey - L[1]) * (t.modY !== undefined ? t.modY : 1); }
+      }
+    }
+    return [dx, dy];
+  }
+  // how far a follow trigger's leader group has moved: GD follows the group's MAIN object's real position change each step
+  // (GJBaseGameLayer::processFollowActions: target->m_positionX - m_lastPosition.x), so a leader turned about a centre
+  // by a rotate trigger carries its followers along its arc (Water #4 in GD, ladder starts lab 2026-12-13: group 769 turned
+  // 173 degrees about 771 drags the follower 772's spikes into the falling cube at x 383; the sim kept them still, moves only).
+  // The main object is taken as the group's first object. GDLM_FOLROT=0 = the moves only (the old rule).
+  const FOLLOW_ROT = ENV.GDLM_FOLROT !== "0";
+  function leadOff(w, s, g, depth) {
+    if (FOLLOW_ROT && w.trig && w.trig.list) {
+      const B = w.base || w; if (!B.leadOf) B.leadOf = new Map();
+      let L = B.leadOf.get(g);
+      if (L === undefined) { L = null; const o = B.objects.find(q => groupsOf(q).includes(g));
+        if (o) { const gs = groupsOf(o), rots = w.trig.list.filter(t => (t.kind === "rotate" || t.kind === "scale") && gs.includes(t.group) && t.cx !== undefined);
+          if (rots.length) L = { o, gs, rots }; }
+        B.leadOf.set(g, L); }
+      if (L) { const P = poseOf(w, s, L.o, L.gs, L.rots, poseCache(w, s)); return [P[0] - L.o.x, P[1] - L.o.y]; }
+    }
+    return groupOffset(w, s, g, depth);
+  }
+  // one tick of a stepped advanced follow (GJBaseGameLayer::processAdvancedFollowAction, dt = 1 step at 240 Hz): the group's
+  // offset s.afs[k] = [dx, dy, vx, vy, steer, processed]
+  function afMainOf(w, g) {
+    const B = w.base || w; if (!B.afMain) B.afMain = new Map();
+    if (!B.afMain.has(g)) { const o = B.objects.find(q => groupsOf(q).includes(g)) || null, P = o && (B.posed || []).find(q => q.o === o);
+      B.afMain.set(g, o ? { o, gs: groupsOf(o), rots: P ? P.rots : null } : null); }
+    return B.afMain.get(g);
+  }
+  function stepAfollow(w, s, t, k) {
+    const S = t.afS, R = afMainOf(w, t.group); if (!R) return;
+    const back = Math.round(S.dly * C.TPS);
+    let tx, ty;
+    if (t.afP) { if (back) { if (!s.ph || s.ph.length <= back) return; const h = s.ph[s.ph.length - 1 - back]; tx = h[0]; ty = h[1]; } else { tx = s.x; ty = s.y; } }
+    else { const L = afMainOf(w, t.afL); if (!L || L.o === R.o) return; if (back && s.tick - back < 0) return;
+      const s2 = back ? Object.assign({}, s, { tick: s.tick - back }) : s, Q = poseOf(w, s2, L.o, L.gs, L.rots, new PoseCache(new Map())); tx = Q[0]; ty = Q[1]; }
+    const P = poseOf(w, s, R.o, R.gs, R.rots, new PoseCache(new Map()));
+    let dx = tx - P[0], dy = ty - P[1];
+    const dist = Math.hypot(dx, dy);
+    if (t.afX) dy = 0; else if (t.afY) dx = 0;
+    if (S.rng && dist > S.rng) return;
+    const A = (s.afs && s.afs[k]) || [0, 0, 0, 0, 0, 0];
+    let [ox, oy, vx, vy, st] = A;
+    if (!A[5] && S.sSpd) { const a = S.sDir * Math.PI / 180; if (!t.afX) vy = S.sSpd * Math.sin(a); if (!t.afY) vx = S.sSpd * Math.cos(a); }   // start direction's reference: UNCHECKED
+    if (S.mode === 1) {
+      const n = Math.hypot(dx, dy), ux = n > 0 ? dx / n : 0, uy = n > 0 ? dy / n : 0;
+      let a = S.acc * 0.0001, fr = S.fr * 0.01;
+      if (S.nearD > 0 && S.nearD > dist) { const q = 1 - dist / S.nearD; a += (S.nearA * 0.01 - a) * q; fr += (S.nearF * 0.01 - fr) * q; }
+      if (fr) { const nx = vx * (1 - fr) + ux * a, ny = vy * (1 - fr) + uy * a; if (!t.afX) vy = ny; if (!t.afY) vx = nx; }
+      else { if (!t.afX) vy += uy * a; if (!t.afY) vx += ux * a; }
+    } else if (S.mode === 2) {
+      const sp = Math.hypot(vx, vy); let ang = Math.atan2(vy, vx);
+      const tg = S.tDir ? Math.atan2(dy, dx) : ang;
+      let diff = tg - ang; while (diff > Math.PI) diff -= 2 * Math.PI; while (diff < -Math.PI) diff += 2 * Math.PI;
+      let ap = S.steer * 0.01;
+      if (S.sLow > 0 && sp <= S.rLow) ap = S.sLow * 0.01; else if (S.sHigh > 0 && S.rHigh > 0 && sp >= S.rHigh) ap = S.sHigh * 0.01;
+      if (S.brk > 0 && Math.abs(diff) > S.brkA && sp > S.brkLim) ap = S.brkS * 0.01;
+      st += (ap - st) / 10;
+      // the decompile adds the steer unsigned (a lost sign, read as: turn by at most `st` toward the target)
+      ang += Math.sign(diff) * Math.min(Math.abs(diff), st);
+      if (!t.afX) vy = Math.sin(ang) * sp; if (!t.afY) vx = Math.cos(ang) * sp;
+    } else if (dx || dy) { const inv = S.ease > 1 ? 1 / S.ease : 1; if (!t.afX) vy = dy * inv; if (!t.afY) vx = dx * inv; }
+    if (S.maxs > 0) { const sp = Math.hypot(vx, vy); if (sp > S.maxs) { vx *= S.maxs / sp; vy *= S.maxs / sp; } }
+    let sx = vx, sy = vy; if (t.afX) sy = 0; else if (t.afY) sx = 0;
+    s.afs = Object.assign({}, s.afs); s.afs[k] = [ox + sx, oy + sy, vx, vy, st, 1];
+  }
+  // where object o (in groups gs, turned by rotates rots) is at state s: [x, y, extra turn]
+  function poseOf(w, s, o, gs, rots, cache) {
+    const hit = cache.sh.get(o); if (hit) return hit;
+    const dep0 = PDEP; PDEP = false;
+    const off = list => { let dx = 0, dy = 0; for (const g of list) { const v = cache.off(w, s, g); dx += v[0]; dy += v[1]; } return [dx, dy]; };
+    const [dx, dy] = off(gs);
+    let px = o.x + dx, py = o.y + dy, turn = 0, scx = 1, scy = 1;
+    if (s.fired && rots) for (const t of rots) for (const key of keysOf(s, t)) {
+      const e = progress(s, t, key);
+      if (e === null) continue;
+      if (t.kind === "scale") {
+        const fx = 1 + (t.sx - 1) * e, fy = 1 + (t.sy - 1) * e;
+        if (t.cx !== undefined) { const co = off(t.cgroups), cx = t.cx + co[0], cy = t.cy + co[1]; px = cx + (px - cx) * fx; py = cy + (py - cy) * fy; }
+        scx *= fx; scy *= fy;
+        continue;
+      }
+      const a = t.deg * e;
+      if (t.cx !== undefined) {
+        const co = off(t.cgroups), cx = t.cx + co[0], cy = t.cy + co[1];
+        const r = a * Math.PI / 180, c = Math.cos(r), sn = Math.sin(r), ux = px - cx, uy = py - cy;
+        px = cx + ux * c + uy * sn; py = cy - ux * sn + uy * c;
+      }
+      if (!t.lock) turn += a;
+    }
+    if (s.fired && w.trig && w.trig.af) for (const g of gs) for (const t of w.trig.af.get(g) || []) {
+      if (t.afS) { if (s.afs) for (const k of keysOf(s, t)) { const A = s.afs[k]; if (A) { px += A[0]; py += A[1]; } } continue; }
+      let on = false; for (const k of keysOf(s, t)) { const v = s.fired[k]; if (v !== undefined && v < s.tick && !(s.stopped && s.stopped[k] !== undefined)) on = true; }
+      if (!on) continue;
+      let tx, ty;
+      if (t.afP) { PDEP = true; tx = s.x; ty = s.y; }
+      else { const B = w.base || w; if (!B.afLead) B.afLead = new Map();
+        if (!B.afLead.has(t.afL)) B.afLead.set(t.afL, B.objects.find(q => groupsOf(q).includes(t.afL)) || null);
+        const L = B.afLead.get(t.afL); if (!L || L === o) continue;
+        const v = off(groupsOf(L).filter(q => q !== g)); tx = L.x + v[0]; ty = L.y + v[1]; }
+      if (!t.afY) px = tx; if (!t.afX) py = ty;
+    }
+    let ay = 0;
+    if (s.fired && w.trig && w.trig.area) { const L = AREAPARENT ? areaParent(w, o) : null, A = areaOff(w, s, L ? px + L[0] : px, L ? py + L[1] : py, gs, cache); px += A[0]; py += ay = A[1]; if (A.length > 2) { scx *= A[2]; scy *= A[3]; turn += A[4]; } }
+    const r = [px, py, turn, scx, scy, ay];   // ay: how much of the height an area move gives (AREAPUSH)
+    if (!PDEP) cache.sh.set(o, r);
+    PDEP = dep0 || PDEP;
+    return r;
+  }
+  // The pose cache (2026-12-09, DIFFICULTY.md "Pose cache"): where the moved objects are depends on the trigger state
+  // (fired, stopped, paused, ... -- copied on write, so many search states at one tick share the same objects) and the
+  // tick, not on the player, except lock-to-player moves still running and player-centred area moves. Group offsets and
+  // object poses that do not read the player go in one map shared by every state with the same trigger state and tick;
+  // the ones that do stay per call (PDEP marks them). ~70% of a capped community solve was re-posing the same objects for
+  // each state. GDLM_POSECACHE=0 = a fresh map per call (the old way).
+  let PDEP = false;
+  const POSECACHE = !(typeof process !== "undefined" && process.env && process.env.GDLM_POSECACHE === "0");
+  const PCTX = new WeakMap();
+  function PoseCache(sh) { this.sh = sh; this.lo = null; }
+  PoseCache.prototype.off = function (w, s, g) {
+    let v = this.sh.get(g); if (v !== undefined) return v;
+    if (this.lo && (v = this.lo.get(g)) !== undefined) { PDEP = true; return v; }
+    const d0 = PDEP; PDEP = false; v = groupOffset(w, s, g);
+    if (PDEP) (this.lo || (this.lo = new Map())).set(g, v); else this.sh.set(g, v);
+    PDEP = d0 || PDEP; return v;
+  };
+  function poseCache(w, s) {
+    if (!POSECACHE || !s.fired) return new PoseCache(new Map());
+    let L = PCTX.get(s.fired); if (!L) { L = []; PCTX.set(s.fired, L); }
+    // field by field, not over a list of names: s[name] is a slow lookup each time (PERF.md "One class of state")
+    for (const c of L) if (c.w === w && c.tick === s.tick && c.stopped === s.stopped && c.paused === s.paused && c.psum === s.psum && c.wseg === s.wseg && c.tgt === s.tgt
+      && c.fol === s.fol && c.lockAt === s.lockAt && c.nfire === s.nfire && c.pf === s.pf && c.afs === s.afs) return new PoseCache(c.map);
+    const c = { w, tick: s.tick, map: new Map(), stopped: s.stopped, paused: s.paused, psum: s.psum, wseg: s.wseg, tgt: s.tgt, fol: s.fol, lockAt: s.lockAt, nfire: s.nfire, pf: s.pf, afs: s.afs };
+    if (L.length >= 6) L.shift(); L.push(c);
+    return new PoseCache(c.map);
+  }
+  // area moves (3006) on an object at (px, py) in groups gs: the summed offset (see readTriggers "area")
+  // linked objects (key 108) with an area parent among them (key 279) all move by the parent's distance; with several parents by the leftmost one
+  // (SAMMAN 152688999 in GD, 2026-12-25: a cube on a linked tile at 1125 whose spike at 1117.5 is a parent too, ticks 883-885: down 2.720, by
+  // 1117.5 2.720, by its own x 2.381; the tile at 1185 with its spike at 1192.5 by its own x). GDLM_AREAPARENT=0 = each by its own place.
+  // [dx, dy] from the object to its parent, null = its own; not in a turned frame
+  // Which one: the leftmost of the linked objects that an area trigger moves at all, whether or not it is marked 279 (Celebration Station 143564993 in
+  // GD, 2026-12-26: dead on tick 3018 there and in the sim since). GDLM_AREALINK=0 = only one marked 279
+  const AREALINK = ENV.GDLM_AREALINK !== "0";
+  const AREAPARENT = ENV.GDLM_AREAPARENT !== "0";
+  function areaParent(w, o) {
+    const k = o.props && o.props["108"]; if (!k || w.base) return null;
+    if (!w._areaPar) { const M = w._areaPar = new Map(); for (const q of w.objects) if (q.props && q.props["108"] && (AREALINK ? groupsOf(q).some(g => w.trig.area.has(g)) : q.props["279"] === "1")) { const e = M.get(q.props["108"]); if (!e || q.x < e.x) M.set(q.props["108"], q); } }
+    const q = w._areaPar.get(k); return q && (q.x !== o.x || q.y !== o.y) ? [q.x - o.x, q.y - o.y] : null;
+  }
+  // while a static camera (1914) holds the view, an area trigger about the camera's centre (538 = -3) goes by the object that camera looks at, where its
+  // own triggers have it: Not water (142831332) in GD, 2026-12-25, ticks 2925-3270: the camera looks at an object locked 30 ahead of the player, and the
+  // tiles under the cube sink as if the centre were there, not 75 ahead. One that holds the height only (101 = 2) leaves x to the player (139832800, 1856). The camera's own way to a new target is not in. GDLM_AREACAM=0 = always 75
+  const AREACAM = ENV.GDLM_AREACAM !== "0";
+  const FLIPROBOT = ENV.GDLM_FLIPROBOT !== "0"; // a standing robot at a gravity portal keeps that tick's gravity step, like the cube (not one a teleport moved on that tick: main level 20, 8130)
+  const SCALEMIN = ENV.GDLM_SCALEMIN !== "0"; // a scale trigger factor under 0.01 counts as 0.01
+  function camTarget(w, s, cache) {
+    if (w.base || !w.staticCams) return null;
+    const c = lastBy(w.staticCams, s.x); if (!c || c.end || !c.aim) return null;
+    const P = poseOf(w, s, c.aim.o, c.aim.gs, c.aim.rots, cache); return [c.yOnly ? s.x + 75 : P[0], P[1]];
+  }
+  const AREAEDGE = ENV.GDLM_AREAEDGE !== "0";
+  function areaOff(w, s, px, py, gs, cache) {
+    let ax = 0, ay = 0, asx = 1, asy = 1, turn = 0, sc = false;
+    const A = w.trig.area, live = [];
+    for (const g of gs) for (const t of A.get(g) || []) {
+      let f = -1; for (const k of keysOf(s, t)) { const v = s.fired[k]; if (v !== undefined && v + (t.delay || 0) <= s.tick && v > f) f = v; }
+      if (f >= 0) live.push([t, f]);
+    }
+    if (!live.length) return [0, 0];
+    // a later area move with the same effect id replaces an earlier one (on any group)
+    let latest = cache.sh.get("areaEid");   // depends on the fired triggers only: shared like the poses
+    if (!latest && live.some(([t]) => t.eid)) { latest = new Map(); cache.sh.set("areaEid", latest);
+      for (const t of (w.trig.areaList || (w.trig.areaList = w.trig.list.filter(t => t.kind === "area" && t.eid)))) for (const k of keysOf(s, t)) {
+        const v = s.fired[k]; if (v !== undefined && v <= s.tick && !(latest.get(t.eidk) >= v)) latest.set(t.eidk, v); } }
+    for (const [t, f] of live) {
+      if (t.eid && latest && latest.get(t.eidk) > f) continue;
+      let cx, cy;
+      if (t.center) { if (t.acx === undefined) continue; let dx = 0, dy = 0;
+        for (const g of t.acgroups) { const v = cache.off(w, s, g); dx += v[0]; dy += v[1]; }
+        cx = t.acx + dx; cy = t.acy + dy; }
+      else if (t.spec === -3) { PDEP = true; const c = AREACAM ? camTarget(w, s, cache) : null; cx = c ? c[0] : s.x + 75; cy = c ? c[1] : s.y; }    // the camera's centre, measured in GD (area lab station 18, 2026-12-25; 79.7 before)
+      else if (t.spec === -1 || t.spec === -2) { PDEP = true; cx = s.x; cy = s.y; }
+      else if (t.spec <= -4 && t.spec >= -11 && AREAEDGE) {
+        // the screen's corners and edges: -4 bottom left, -5 left, -6 top left, -7 bottom, -8 top, -9 bottom right, -10 right,
+        // -11 top right; GD's view is 569 x 320 at zoom 1. Buzz Wave (152894176) drops its floor in at the right edge and out at
+        // the left one; read as (0, 0) the spikes hung over the start. The camera's height is a guess (the band's middle, else
+        // the ground view's 70 or the player's height). UNCHECKED in GD. GDLM_AREAEDGE=0 = centre (0, 0)
+        PDEP = true; const side = t.spec === -7 || t.spec === -8 ? 0 : t.spec >= -6 ? -1 : 1, up = t.spec === -5 || t.spec === -10 ? 0 : t.spec === -6 || t.spec === -8 || t.spec === -11 ? 1 : -1;
+        cx = s.x + 75 + side * 284.5; cy = (isFinite(s.ceilY) ? (s.floorY + s.ceilY) / 2 : Math.max(70, s.y)) + up * 160; }
+      else { cx = 0; cy = 0; }
+      let dist, sign;
+      if (t.dir === 1 || t.dir === 2) {
+        const adj = (t.dir === 1 ? px - (cx + t.off) : py - (cy + t.offY));   // 220 / 252 = Offset / Offset Y: they shift the centre
+        dist = t.two ? Math.abs(adj) * (adj >= 0 ? t.mb : t.mf) : adj * (adj >= 0 ? t.mb : t.mf); sign = adj;   // as the decompile: behind the centre the distance is negative (ratio 0: inbound = in place, else fully moved); two directions (283) = either side (a guess)
+      } else { dist = Math.hypot(px - (cx + t.off), py - (cy + t.offY)); sign = py - cy; }
+      const len = t.len;
+      let r = len ? dist / len : (dist > 0 ? 1 : 0);
+      if (t.dz) r = (r - t.dz) / (1 - t.dz);
+      r = r >= 1 ? 1 : r <= 0 ? 0 : r;
+      if (t.inb) r = 1 - r;
+      if (r >= 1) continue;
+      // the IN ease on both sides of the centre: MEASURED (area lab in GD, 2026-12-25: all 20 move stations within 0.005 units; the
+      // old "out ease on one side" was up to 15 off). Key 261 (its own out ease, a guess) keeps the old choice. GDLM_AREAEASE=old
+      const inn = sign <= 0 || !(t.eo || AREAEASE_OLD);
+      const e = inn ? ease(t.ein, t.rin, r) : ease(t.eout, t.rout, r);
+      if (t.aturn) { if (t.deg) { turn += (1 - e) * t.deg; sc = true; } continue; }
+      if (t.ascale) { if (t.asx !== 1 || t.asy !== 1) { asx *= (t.asx - 1) * (1 - e) + 1; asy *= (t.asy - 1) * (1 - e) + 1; sc = true; } continue; }
+      if (t.xy) { ax += (1 - e) * t.mx; ay += (1 - e) * t.my; continue; }
+      let m = t.dist, ux, uy;
+      if (!m) continue;
+      if (t.rel) { const dx = px - cx, dy = py - cy, mag = Math.hypot(dx, dy);
+        if (t.rfade > mag) m *= mag / t.rfade; ux = mag > 0 ? dx / mag : 0; uy = mag > 0 ? dy / mag : 0; }
+      else { const a = (t.ang - 90) * Math.PI / 180; ux = Math.cos(a); uy = Math.sin(a); }
+      ax += (1 - e) * m * ux; ay += (1 - e) * m * uy;
+    }
+    return sc ? [ax, ay, asx, asy, turn] : [ax, ay];
+  }
+  // for drawing: the objects triggers move, where they are in state s ({i, o: moved copy, off})
+  function posedObjects(w, s) {
+    const cache = poseCache(w, s);
+    return (w.posed || []).map(p => {
+      const [x, y, turn, scx, scy] = poseOf(w, s, p.o, p.groups, p.rots, cache);
+      const o = Object.assign({}, p.o, { x, y, rot: (p.o.rot || 0) + turn });
+      if (scx !== 1 || scy !== 1) o.props = scaledProps(p.o, scx, scy);
+      return { i: p.i, o, off: !!(s.off && p.groups.some(g => s.off[g])) };
+    });
+  }
+  // an object's keys with a scale trigger's factors on top of its own scale (32 uniform, 128 / 129 x / y)
+  function scaledProps(o, scx, scy) {
+    const p = Object.assign({}, o.props), base = p["32"] !== undefined ? +p["32"] : 1;
+    p["128"] = String((p["128"] !== undefined ? +p["128"] : base) * scx); p["129"] = String((p["129"] !== undefined ? +p["129"] : base) * scy);
+    return p;
+  }
+  // A solid a trigger turns keeps an upright box: GD's cube stood level on Dash's swinging platform (object 242, tilted
+  // 0.3 to 3 degrees) at the height of its unturned top, where the box around the turned block had put it 0.12 higher and
+  // rising (the main level Dash played in GD 2026-12-24, ticks 485-494; knowledge/mains/gdruns). GDLM_TURNEDSOLID=old = the
+  // box around the turned block
+  const TURNEDSOLID = ENV.GDLM_TURNEDSOLID !== "old";
+  const turnedRot = (b, turn) => { const r = (b.o.rot || 0) + turn; return TURNEDSOLID && b.kind === "solid" && r % 90 ? Math.round(r / 90) * 90 : r; };
+  // BLOCKTHROW: last tick's push v0 (in the player's own speed units), this tick's v1
+  function throwOff(s, v0, v1) {
+    const g = s.grav, v = Math.min(v0 * g, 20);
+    if (v0 * g <= 5 || v1 * g >= v0 * g || Math.abs(v0 - v1) <= 0.5) return;
+    if (s.vy * g <= v) { s.vy = g * q3(v); s.grounded = false; }
+    s.onSlope = false; s.gI = undefined;
+  }
+  // how far triggers moved block b up on this tick; an area move about the player too, so he is taken a tick back as well (Not water 142831332 in
+  // GD, 2026-12-25, tick 2103: a cube going up at 8.7 meets the side of a tile 8.26 under its top that rises 0.001 a tick, and is put on it, its
+  // speed kept). GDLM_AREARISE=0 = such a tile counts as still
+  const AREARISE = ENV.GDLM_AREARISE !== "0";
+  function blockRise(w, s, b) {
+    const q = clone(s); q.tick = s.tick - 1; if (AREARISE) q.x = s.x - SPEEDS[s.sp].x * C.DT;
+    return poseOf(w, s, b.o, b.groups, b.rots, poseCache(w, s))[1] - poseOf(w, q, b.o, b.groups, b.rots, poseCache(w, q))[1];
+  }
+  // a rising cube's or robot's feet are `deep` under the top of block b, which rises itself: is he put on it? The reach is LAND plus the block's own
+  // rise. The robot: four in GD (152688999 tick 3236, 10.04 deep on a block rising 0.05; 26618473 tick 3260, 9.87; 152685340 tick 11583, 8.15;
+  // 28200611 tick 8175, 5.01; the first not at 10.97 the tick before). GDLM_ROBOTRISE=0 = the cube only, reach LAND
+  const PADEDGE = ENV.GDLM_PADEDGE !== "0";
+  const PADOG = ENV.GDLM_PADOG !== "0";
+  const ROBOTCUBE = ENV.GDLM_ROBOTCUBE !== "0";
+  const ROBOTRISE = ENV.GDLM_ROBOTRISE !== "0";
+  // ... and the spider (152755949 in GD, 2026-12-26, tick 8602: rising at 4.64, 9.2 under a block that goes up 0.02 a tick, put on it with its speed
+  // kept; not at 10.2 the tick before). GDLM_SPIDERRISE=0 = cube and robot only
+  const SPIDERRISE = ENV.GDLM_SPIDERRISE !== "0";
+  const liftable = m => m === "cube" || (ROBOTRISE && m === "robot") || (SPIDERRISE && m === "spider");
+  // the same at the low end of a floor slope whose foot goes up (here by shrinking about its middle, 0.004 a tick): a rising cube that touches its
+  // side with his feet less than LAND under the slope's line, drawn on before the foot, is put on that line, his speed kept (149517742 in GD,
+  // 2026-12-26, tick 451: 4.7 under it at vy 6.5, the first tick he touches). ONE sample. GDLM_SLOPERISE=0 = he flies on beside the slope
+  const SLOPERISE = ENV.GDLM_SLOPERISE !== "0";
+  function footRise(w, s, b) {
+    const q = clone(s); q.tick = s.tick - 1; if (AREARISE) q.x = s.x - SPEEDS[s.sp].x * C.DT;
+    const a = poseOf(w, s, b.o, b.groups, b.rots, poseCache(w, s)), z = poseOf(w, q, b.o, b.groups, b.rots, poseCache(w, q));
+    return a[1] - z[1] + (b.y1 - b.y0) / 2 * (z[4] / a[4] - 1);
+  }
+  function slopeRises(w, s, b, m, h, px0) {
+    if (!SLOPERISE || !b.dyn || m !== "cube" || s.grav !== 1 || b.up < 0 || s.vy <= 0 || s.onSlope || !touching(s, b)) return false;
+    const x = s.x + h * Math.tan(Math.atan(b.rise) / 2); if (x >= b.x0 || px0 + h > b.x0) return false;
+    const y = b.y0 - (b.x0 - x) * b.rise + h;
+    if (s.y >= y || y - s.y > LAND || footRise(w, s, b) <= 1e-4) return false;
+    s.y = y; return true;
+  }
+  // the block must rise by 0.001 a tick at least (143564993 in GD, 2026-12-26, tick 2136: 2.9 deep on a tile rising 0.0008 he is not lifted, a tick
+  // later he is; 142831332 above is lifted at 0.0012). The cut between the two is a guess. GDLM_LIFTMIN=0 = 0.0001
+  const LIFTMIN = ENV.GDLM_LIFTMIN !== "0";
+  function risesUnder(w, s, b, deep) {
+    if (deep > LAND + (ROBOTRISE ? 2 : 0)) return false;
+    const up = blockRise(w, s, b) * s.grav; return up > (LIFTMIN ? 1e-3 : 1e-4) && deep <= LAND + (ROBOTRISE ? up : 0);
+  }
+  // an orb an area turn (3007) has turned is touched by the turned boxes, his too, for good, also once it stands straight again: WORLDWIDE
+  // (145352194) in GD, 2026-12-26, tick 708: a ball over the corner of an orb back at 0 degrees, 33 to its right and 30 above, his upright box 0.13
+  // into it, his turned one clear of it: the press did nothing. ONE press. GDLM_AREATURNORB=0 = the upright boxes
+  const AREATURNORB = ENV.GDLM_AREATURNORB !== "0";
+  function areaTurned(w, s, b) {
+    if (b.aturnT === undefined) { b.aturnT = null;
+      if (AREATURNORB && b.kind === "orb" && !w.base && !((b.o.rot || 0) % 90)) { const L = w.trig.list.filter(t => t.aturn && t.deg && b.groups.some(g => (w.trig.area.get(g) || []).includes(t))); if (L.length) b.aturnT = L; } }
+    return !!b.aturnT && b.aturnT.some(t => keysOf(s, t).some(k => s.fired[k] !== undefined && s.fired[k] <= s.tick));
+  }
+  // the dynamic objects near the player, moved to where they are now (toggled-off ones left out)
+  function nearDyn(w, s, out, allRows) {
+    if (!w.dyn || !w.dyn.length) return out;
+    const cache = poseCache(w, s);
+    // the dynamic objects whose reach meets this 30-unit column (+-40), kept per column in w.dyn's order: the scan of every
+    // moving object each step cost 32 us a step with 990 of them (tools/flylab.js layout C, crowd 30) against 9 with 90
+    if (w._dynColsOf !== w.dyn) { w._dynColsOf = w.dyn; w._dynCols = new Map(); }
+    const col = Math.floor(s.x / 30);
+    let list = w._dynCols.get(col);
+    if (!list) { const lo = col * 30 - 40, hi = col * 30 + 70; list = w.dyn.filter(b => !(b.reach[1] < lo || b.reach[0] > hi)); w._dynCols.set(col, list); }
+    const shared = out;   // near()'s own list: copied before the first object goes in
+    for (const b of list) {
+      if (b.reach[1] < s.x - 40 || b.reach[0] > s.x + 40) continue;
+      if (s.off && b.groups.some(g => s.off[g])) continue;
+      // rotates: the object's centre turns about the centre object (both where their moves put them),
+      // and the object itself turns with it unless locked
+      const P = poseOf(w, s, b.o, b.groups, b.rots, cache), [px, py, turn, scx, scy, ay] = P;
+      if (b.secCheck && Math.abs((s.x > 0 ? Math.floor(s.x / 100) : 0) - (px > 0 ? Math.floor(px / 100) : 0)) > 1) continue;   // GD's collision sections (see makeWorld)
+      if (w.ySec && !allRows && Math.abs(yCell(s.y) - yCell(py)) > 1 && !(b.o.props && b.o.props["511"] === "1")) continue;
+      if (out === shared) out = shared.slice();
+      if (turn % 360 || scx !== 1 || scy !== 1) {
+        // the turned / scaled copy rides on the pose (shared by the states that share it: no hitbox rebuilt per state)
+        if (!P._e || P._b !== b) { const hb = O.hitbox(Object.assign({}, b.o, { x: px, y: py, rot: turnedRot(b, turn) }, scx !== 1 || scy !== 1 ? { props: scaledProps(b.o, scx, scy) } : {}));
+          P._b = b; P._e = { ...b, ...hb, obb: hb.obb, mx: 0, my: 0, up0: py - b.o.y }; }   // up0: how far it stands off its built height (standOn)
+        out.push(P._e);
+      } else {
+        const mx = px - b.o.x, my = py - b.o.y;
+        if (!mx && !my) {
+          if (areaTurned(w, s, b)) { if (!b._at) b._at = { ...b, outer: true, obb: { cx: b.o.x, cy: b.o.y, c: 1, s: 0, hw: (b.x1 - b.x0) / 2, hh: (b.y1 - b.y0) / 2 } }; out.push(b._at); }
+          else out.push(b);
+          continue; }
+        // the moved copy is kept on the object while its offset stays (a group parked after its move): no copy a step
+        const ty = AREAPUSH ? my : Math.round((my - ay) * 1e6) / 1e6;
+        if (b._mx !== mx || b._my !== my || b._mv.ty !== ty) { b._mx = mx; b._my = my; b._mv = { ...b, ty, x0: b.x0 + mx, x1: b.x1 + mx, y0: b.y0 + my, y1: b.y1 + my, mx, my, _mv: null }; }   // a spread, never Object.assign({}, b): see clone
+        out.push(b._mv);
+      }
+    }
+    return out;
+  }
+
+  // the level's secret coins (id 142) in x order: { k (bit), i, x1, o }; one list per level (the base world's objects)
+  function coinList(w) {
+    const b = w.base || w;
+    if (!b._coins) b._coins = b.items.filter(it => it.coin).sort((p, q) => p.o.x - q.o.x || p.o.y - q.o.y).map((it, k) => ({ k, i: it.i, x1: it.x1, o: it.o }));
+    return b._coins;
+  }
+  function coinBit(w, it) { for (const c of coinList(w)) if (c.i === it.i) return c.k; return -1; }   // by object index: the same in every frame world
+  // coins split states only when the run must take them (needCoins); a plain solve merges twins that differ by a coin
+  // in a level with listeners (event / collision triggers, STORYFIGHT.md) a press can switch groups on and off and queue
+  // spawns, so two states at the same place differ by what is on and what is still to come: both go in the solvers' keys
+  // (both maps are copied before they are written to, so what a map says is worked out once: a boss fight has hundreds of each)
+  const OFFSAY = new WeakMap(), LASTFIRE = new WeakMap();
+  function offSay(off) { let a = OFFSAY.get(off); if (a === undefined) { a = ""; for (const g in off) if (off[g]) a += g + ","; OFFSAY.set(off, a); } return a; }
+  function lastFire(f) { let m = LASTFIRE.get(f); if (m === undefined) { m = -1; for (const k in f) if (f[k] > m) m = f[k]; LASTFIRE.set(f, m); } return m; }
+  const LISKEY = s => {
+    let p = s.pend ? s.pend.length : 0; if (s.fired && lastFire(s.fired) > s.tick) for (const k in s.fired) if (s.fired[k] > s.tick) p++;
+    return (s.off ? offSay(s.off) : "") + "/" + p + "/" + (s.lis ? s.lis.length : 0); };
+  // touch triggers (key 11) fire only when the player's box meets them, so two states at the same place can differ by a
+  // block a touch moved: the fired touches near the player go in the keys too (CHAOTIC 151677971: a jump fires two touch
+  // moves that raise group 6; merged with the twin that walked under them, the solver kept the one that dies, 2.7%)
+  const TOUCHKEY = (w, s) => { const T = (w.base || w).trig; if (!T || !T.touch.length || !s.fired || TOUCH_OFF) return "";
+    let a = ""; for (const t of T.touch) if (t.live && s.fired[t.k] !== undefined && t.x > s.x - 900) a += t.k + ","; return a; };
+  const TOUCH_OFF = typeof process !== "undefined" && process.env && process.env.GDLM_TOUCHKEY === "0";
+  const COINKEY = (w, s) => ((w.base || w).needCoins ? (s.coins || 0) : 0) + ((w.base || w).trig && ((w.base || w).trig.listen || (w.base || w).trig.rings) ? "|" + LISKEY(s) : "") + TOUCHKEY(w, s);
+  function coinCount(s) { let n = 0, c = s.coins || 0; while (c) { n += c & 1; c >>= 1; } return n; }
+  // the fields of a state that hold an object's place in the level's list, and the maps keyed by a trigger's place in the
+  // world's (list: a plain list of such places): what a state of one version of a level needs renamed to stand in another
+  // (lib/incsolve.js, lib/difficulty.js). A new field that names an object or a trigger goes in here
+  const STATE_REFS = { object: ["slopeI", "snapI", "gI", "dtI", "tpI", "cslEdge"], trigger: ["fired", "stopped", "offDone", "tnext", "lockAt", "paused", "psum", "tgt", "fol", "nfire", "pf", "afs"], list: ["lis"] };
+  // a teleport that puts him inside his band, right against its edge too, leaves the band as it was: Project Muse (31912642) starts as a
+  // two-player UFO whose player 2 is put exactly at the roof (285 of 300) on tick 33 and has to stay there. A cube has no band to be in: keep it moving's (152388952) is put
+  // high up, then takes a spider portal and falls in from above. GDLM_TPEDGE=0 = he flew off over the roof
+  function tpInBand(s) {
+    const h = s.mini ? 9 : 15;
+    return ENV.GDLM_TPEDGE !== "0" && s.ceilY < Infinity && s.y - h >= s.floorY - 0.01 && s.y + h <= s.ceilY + 0.01;
+  }
+  // A safe head (an H block, 1859) stopped under a block. A touch trigger that fills the block's own box is still met: the
+  // player is in it before he is put back under it (a block hit from below that answers, like CHAOTIC 151677971's two at
+  // block 178, the second of which takes the spike ahead out of the floor's way). GDLM_BUMPTOUCH=0 = only where he is put.
+  const BUMPTOUCH = ENV.GDLM_BUMPTOUCH !== "0";
+  function headStop(s, b, h) {
+    if (BUMPTOUCH) s.bumpY = s.y;
+    s.y = s.grav === 1 ? b.y0 - h : b.y1 + h; if (s.vy * s.grav > 0) s.vy = 0;
+  }
+
+  function startState(w) {
+    const b = w && (w.base || w), q = b && b.trig && b.trig.queue;
+    const s = startState0(w);
+    if (q && q.rots.length) s.d = s.x;   // progressX: the run's distance, the "x" of a level that turns (2900)
+    return s;
+  }
+  // how far a run has come: its x, or in a level that turns its gameplay (2900) the distance travelled -- x goes up,
+  // down and back there (its frame's coordinate, see frameWorld), the distance only grows
+  const progressX = s => (s.d !== undefined ? s.d : s.x);
+  // The level header's start settings (GD 2.2081 LevelSettingsObject: kA2 start mode 0 cube, 1 ship, 2 ball, 3 UFO,
+  // 4 wave, 5 robot, 6 spider, 7 swing; kA3 mini; kA8 dual; kA11 flipped gravity). GJBaseGameLayer::setupLevelStart
+  // applies them in this order: flip gravity, dual (player 2 the other way up), mini (both players), then the mode
+  // with no portal, so the flying band sits on the ground (updateDualGround with no portal object: floor 0 --
+  // ASSUMED, not measured). Before 2026-11-25 only kA4 (speed) was read: Bloodbath (10565740) starts as a ship and
+  // the sim ran it as a cube (DIFFICULTY.md "Community demons"). Not read: kA20 reverse, kA28 mirror (view only).
+  const START_MODES = ["cube", "ship", "ball", "ufo", "wave", "robot", "spider", "swing"];
+  function startOf(header) {
+    const v = k => { const r = new RegExp("(?:^|,)" + k + ",([^,;]*)").exec(header || ""); return r ? r[1] : null; };
+    const st = { mode: START_MODES[+v("kA2") || 0] || "cube", mini: v("kA3") === "1", dual: v("kA8") === "1", flip: v("kA11") === "1" };
+    return st.mode === "cube" && !st.mini && !st.dual && !st.flip ? null : st;
+  }
+  function startState0(w) {
+    const s = clone({ tick: 0, x: C.START_X, y: C.SIZE / 2, vy: 0, grav: 1, sp: w ? w.startSpeed : 1,
+                      mode: "cube", floorY: 0, ceilY: Infinity,
+                      grounded: true, onSlope: false, dashing: false, used: [], buffered: false, ring: false,
+                      dead: false, done: false, why: "", killer: null, act: "", rot: 0 });   // clone: with every other field there, undefined
+    // items carried in from the attempt before (persistent items, LIVES.md): w.itemStart, set per attempt by lib/lives.js
+    const its = w && (w.base || w).itemStart;
+    if (its) s.it = Object.assign({}, its);
+    const sy = w && (w.base || w).spawnY;
+    if (sy != null && sy !== s.y) { s.y = sy; s.grounded = sy <= C.SIZE / 2; }
+    const st = w && (w.base || w).start;
+    if (!st) return s;
+    if (st.flip) s.grav = -1;
+    if (st.mini) s.mini = true;
+    if (st.mode !== "cube") {
+      s.mode = st.mode; s.grounded = false;
+      if (BAND[st.mode]) { s.floorY = 0; s.ceilY = BAND[st.mode]; }
+    }
+    if (st.dual) {
+      // player 2: a copy the other way up (lib/dual.js keeps its own fields in s.p2); every mode has a band in dual
+      const H = D.dualBandOf(DUAL_API, s.mode);   // as lib/dual.js setBand
+      s.floorY = 0; s.ceilY = H; s.dualBand = true; s.dualY = s.y; s.grounded = false;
+      s.p2 = clone(s); s.p2.used = []; s.p2.grav = -s.grav; s.p2.p2 = null;
+    }
+    return s;
+  }
+  // GD keeps vertical speed on a 0.001 grid: every velocity step is rounded (gdsolver's qVy,
+  // measured: a 0.0432 step goes 0 -> 0.043 -> 0.086 -> 0.129).
+  const q3 = v => Math.round(v * 1000) / 1000;
+  // spread, not Object.assign({}, s): on V8 (node 22) Object.assign into {} of a 20+ field state makes a dictionary-mode
+  // object -- 5.8 us a copy and slow field reads in step() -- where a spread keeps the fast shape (64 ns). Every solver,
+  // window measure and replay clones states: humanCost spent 45% of its time copying (lib/incsolve.js session, 2026-11-23)
+  // Since 2026-12-23 not a spread either: once states of several shapes had been spread at one place, V8 gave every copy a
+  // hidden class of its own (15,822 classes along the 22,997 states of GDLM 110), so step() was compiled for a class that
+  // never came back and ran in V8's slow path. A State writes every field a state can have, always in this order, so all
+  // states are one class. A new field of a state goes in here too (tests/fast_states.js fails without it), and a copy of a
+  // state is GD.cloneState(s), never { ...s } (PERF.md "One class of state").
+  function State(s) {
+    this.tick = s.tick; this.x = s.x; this.y = s.y; this.vy = s.vy; this.grav = s.grav; this.sp = s.sp; this.mode = s.mode;
+    this.floorY = s.floorY; this.ceilY = s.ceilY; this.grounded = s.grounded; this.onSlope = s.onSlope;
+    this.dashing = s.dashing; this.used = s.used ? s.used.slice() : []; this.buffered = s.buffered; this.ring = s.ring; this.dead = s.dead;
+    this.done = s.done; this.why = s.why; this.killer = s.killer; this.act = s.act; this.rot = s.rot; this.wasHeld = s.wasHeld;
+    this.mini0 = s.mini0; this.mode0 = s.mode0; this.wasG = s.wasG; this.noCtlWas = s.noCtlWas; this.hDead = s.hDead; this.lb = s.lb;
+    this.robotLet = s.robotLet; this.prev = s.prev; this.og = s.og; this.waveOn = s.waveOn; this.grew = s.grew;
+    this.slopeRise = s.slopeRise; this.slT = s.slT; this.spT = s.spT; this.slMini = s.slMini; this.pin = s.pin; this.spin = s.spin; this.slopeI = s.slopeI; this.slopeEdge = s.slopeEdge; this.snapI = s.snapI;
+    this.snapCx = s.snapCx; this.snapCy = s.snapCy; this.snapD = s.snapD; this.snapNo = s.snapNo; this.gI = s.gI; this.gMy = s.gMy; this.ringKeep = s.ringKeep;
+    this.boost = s.boost; this.dashAngle = s.dashAngle; this.dashDeg = s.dashDeg; this.dashTurn = s.dashTurn; this.swingPend = s.swingPend;
+    this.modeIn = s.modeIn; this.bandT = s.bandT; this.portalY = s.portalY; this.freeMode = s.freeMode; this.hover = s.hover; this.ogLast = s.ogLast;
+    this.lflip = s.lflip; this.obA = s.obA; this.obB = s.obB; this.obZ = s.obZ; this.dArm = s.dArm; this.waveDy = s.waveDy;
+    this.fired = s.fired; this.tp = s.tp; this.off = s.off; this.offDone = s.offDone; this.lockAt = s.lockAt;
+    this.mini = s.mini; this.tgt = s.tgt; this.tnext = s.tnext; this.pend = s.pend; this.stopped = s.stopped;
+    this.nfire = s.nfire; this.fol = s.fol; this.paused = s.paused; this.psum = s.psum; this.ph = s.ph; this.pf = s.pf;
+    this.yh = s.yh; this.afs = s.afs; this.it = s.it; this.lis = s.lis; this.cq = s.cq; this.d = s.d; this.hd = s.hd;
+    this.ch = s.ch; this.crev = s.crev; this.cslRise = s.cslRise; this.cslY0 = s.cslY0; this.cslXe = s.cslXe; this.udS = s.udS; this.udX = s.udX; this.udL = s.udL;
+    this.cslEdge = s.cslEdge; this.tpd = s.tpd; this.noCtl = s.noCtl; this.noCtl2 = s.noCtl2; this.gmod = s.gmod; this.slog = s.slog; this.cin = s.cin;
+    this.tHeld = s.tHeld; this.tpAt = s.tpAt; this.tpOut = s.tpOut; this.tpI = s.tpI; this.tpSx = s.tpSx; this.tpSy = s.tpSy; this.p2 = s.p2; this.dualReq = s.dualReq;
+    this.dualBand = s.dualBand; this.dualY = s.dualY; this.dualPY = s.dualPY; this.dualFree = s.dualFree; this.soloY = s.soloY;
+    this.fhArm = s.fhArm; this.bumpY = s.bumpY; this.najArm = s.najArm; this.najHold = s.najHold; this.fPend = s.fPend; this.hArm = s.hArm;
+    this.wseg = s.wseg; this.dtN = s.dtN; this.dtI = s.dtI; this.coins = s.coins; this.fTick = s.fTick; this.fIds = s.fIds;
+    this.tlis = s.tlis; this.tHeld2 = s.tHeld2; this.seqI = s.seqI; this.cnt = s.cnt; this.cntDone = s.cntDone; this.rin = s.rin;   // GDLM_ROOMS
+    this.split = s.split; this.dir = s.dir; this.scam = s.scam; this.camC = s.camC;
+    this.thr = s.thr;   // how fast a moved block pushed him up last tick (BLOCKTHROW)
+    this._clr = s._clr;   // the solver's own: the room round a flyer
+  }
+  State.prototype = Object.prototype;   // a plain object to everybody else (deepEqual, JSON, for..in)
+  function clone(s) { return new State(s); }
+  const STATE_NUM = ["x", "y", "vy", "rot", "floorY", "ceilY"];
+  // every field may hold anything from the start: V8 learns that here, once, not one mode change at a time in the middle of
+  // a run (ANY_STATE is kept, or V8 throws what it learned away with it)
+  // -- but for the fields that are always a number with a fraction: known as that, a write changes it in place; as "anything"
+  // every write makes a new number object
+  const ANY_STATE = new State({ used: [], x: 0.5, y: 0.5, vy: 0.5, rot: 0.5, floorY: 0.5, ceilY: 0.5 });
+  for (const v of [1, 0.5, undefined, "", {}, 1]) for (const k in ANY_STATE) if (typeof v === "number" || !STATE_NUM.includes(k)) ANY_STATE[k] = v;
+  State.any = ANY_STATE;
+
+  // the static objects within 40 units of x. A world's columns never change after makeWorld, so the list for each
+  // column span is built once (same order as before) and kept on the world; a copy only where nearDyn appends to it
+  // the list is shared by every state that stands there: nobody writes to it (nearDyn copies it before adding to it). It carries
+  // itself sorted by what step() asks (byKind), so no loop there walks the solids to find a portal
+  const yCell = y => y > -90 ? Math.floor((y + 90) / 100) : 0;
+  // a solid wholly inside a floor slope, its top under the slope's face all along, does not catch a player who falls past it with his foot
+  // point over the slope: he drops on to the slope (Discolite 152803582 in GD, 2026-12-25, tick 10260: a robot at -15 past a 1.5 wide upright plank set in
+  // the high end of a falling 2:1 slope; the sim stood him on the plank). MEASURED on that robot, the cube by the same rule. GDLM_SLOPEHIDES=0 = off
+  const SLOPEHIDES = ENV.GDLM_SLOPEHIDES !== "0";
+  function slopeCovers(objs, b, s, m, h) {
+    if (s.grav === -1) return BEHINDSLOPE && s.cslXe !== undefined && !(s.udS && udPast(s) && b.x1 > s.udS.x1 + 0.5) && (m === "ball" || m === "cube" || m === "spider" || m === "robot") && b.y0 >= s.cslY0 - 0.5 && (s.cslXe >= 0 ? b.x1 <= s.cslXe + 0.5 && s.x < b.x1 : b.x0 >= -s.cslXe - 0.5 && s.x > b.x0);
+    return SLOPEHIDES && s.vy <= 0 && (m === "robot" || m === "cube") && hiddenInSlope(objs, b, s, h);
+  }
+  // "inside" to a tenth of a unit: planks are set flush with the slope's high end (151267978 in GD, 2026-12-26, tick 9152: a plank .05 out of a falling
+  // slope's side, its top level with the slope's: a robot at -10.6 fell past it and landed on the slope 3 ticks later). GDLM_PLANKSLACK=0 = strictly
+  // ... and its corner may stand up to a unit out of the slope's face there (.73 on that plank)
+  const PLANKSLACK = +(ENV.GDLM_PLANKSLACK || 0.1), PLANKPOKE = PLANKSLACK ? 1 : 0;
+  function hiddenInSlope(objs, b, s, h) {
+    for (const q of objs.byKind ? objs.byKind.body : objs) {
+      if (q.kind !== "slope" || q.ceil || b.x0 < q.x0 - PLANKSLACK || b.x1 > q.x1 + PLANKSLACK || b.y1 >= q.y1 + PLANKSLACK || b.y1 <= q.y0 + 1 || (q.up < 0 ? s.x - h * Math.tan(Math.atan(q.rise) / 2) < q.x0 : s.x + h * Math.tan(Math.atan(q.rise) / 2) > q.x1)) continue;
+      if (b.y1 < q.y1 - (q.up < 0 ? b.x1 - q.x0 : q.x1 - b.x0) * q.rise + PLANKPOKE) return true;
+    }
+    return false;
+  }
+
+  // xs = the x whose section counts: step() moves first and collides after, so the tick that carries the player over a section's line already
+  // tests from the new one (Discolite 152803582 in GD, 2026-12-25, tick 7749). GDLM_SECAFTER=0 = the section he set off from
+  const SECAFTER = ENV.GDLM_SECAFTER !== "0";
+  function near(w, x, y, xs = x) {
+    const c0 = Math.floor((x - 40) / 30), c1 = Math.floor((x + 40) / 30);
+    // with section limits (secLo / secHi: whole 100-unit sections) the list also depends on the player's section
+    const memo = w._near || (w._near = new Map()), key = w.secCull ? (c0 * 4 + (c1 - c0)) + "/" + Math.floor(xs / 100) : c0 * 4 + (c1 - c0);
+    if (w.ySec && y !== undefined) return nearY(w, near(w, x, undefined, xs), yCell(y));
+    let out = memo.get(key);
+    if (!out) {
+      out = []; const seen = new Set();
+      for (let c = c0; c <= c1; c++) {
+        const l = w.cols.get(c);
+        if (l) for (const b of l) if (!seen.has(b)) { seen.add(b); out.push(b); }
+      }
+      if (w.secCull) out = out.filter(b => b.secLo === undefined || (xs >= b.secLo && xs < b.secHi));
+      out.byKind = byKind(out);
+      memo.set(key, out);
+    }
+    return out;
+  }
+  // near()'s list for a player in y cell c (a level with Y sections): one copy per cell, kept on the list
+  function nearY(w, all, c) {
+    const m = all.byCell || (all.byCell = new Map());
+    let out = m.get(c);
+    if (!out) {
+      const y = c * 100 - 90 + 50;
+      out = all.some(b => b.syLo !== undefined && (y < b.syLo || y >= b.syHi)) ? all.filter(b => b.syLo === undefined || (y >= b.syLo && y < b.syHi)) : all;
+      if (out !== all) out.byKind = byKind(out);
+      m.set(c, out);
+    }
+    return out;
+  }
+  // a list of objects in its own order, cut into what each loop of step() looks at: teleport portals; solids and slopes; the rest
+  const REST_ORDER = ENV.GDLM_RESTORDER !== "0";
+  function byKind(list) {
+    const tp = [], body = [], rest = [];
+    for (const b of list) {
+      if (b.kind === "teleport") tp.push(b);
+      if (b.kind === "solid" || b.kind === "slope") { body.push(b); if (b.coin) rest.push(b); } else rest.push(b);
+    }
+    // GD walks portals, pads and the like one 100-unit section after another, in object order (Deadlocked in GD, 2026-12-24, tick
+    // 7273: a pad, then the gravity portal after it, so -16 halved to -8; this list came by 30-unit column, the wide portal
+    // first). GDLM_RESTORDER=0 = by column
+    if (REST_ORDER) rest.sort((a, b) => bySec(b, a));
+    return { tp, body, rest };
+  }
+  const ov = (ax0, ax1, ay0, ay1, b) => ax0 < b.x1 && b.x0 < ax1 && ay0 < b.y1 && b.y0 < ay1;
+  const FORCE_DT = 0.225;    // the force block's per-tick scale (FITTED, GLUNGUS probe 2655: force 2 in ball +0.270 a tick)
+  // a hazard's box only touched kills, as an orb's is taken (cocos2d's intersectsRect): a ball rolling with its top exactly at a saw's lowest
+  // edge, y 558, died on the tick its side got there (393159 in GD, 2026-12-25). GDLM_HAZEDGE=0 = they must overlap
+  const HAZEDGE = ENV.GDLM_HAZEDGE !== "0";
+  const touchingEdge = (s, b) => { const k = halfOf(s); return s.x - k <= b.x1 && b.x0 <= s.x + k && s.y - k <= b.y1 && b.y0 <= s.y + k; };
+  const touching = (s, b) => { const k = halfOf(s); return ov(s.x - k, s.x + k, s.y - k, s.y + k, b); };
+  // a portal turned off the grid is touched only through its turned box (GD tests a rotated object's oriented box): the
+  // user's Deadlocked attempt, 2026-11-26, step 858: the wave flies over a cube portal turned 53 degrees (x 1139, y 87)
+  // whose straight bounding box it grazes, and stays a wave. GDLM_PORTAL_OBB=0 = the bounding box
+  const PORTAL_OBB = ENV.GDLM_PORTAL_OBB !== "0";
+  // a dashing cube is drawn at the dash's angle, and turns on unseen the way its gravity spins it: at the dash's end it shows that turn, and
+  // spins on from there. SEEN in GD (2026-12-25, six dash ends in four levels): 3.75-4.0 degrees a tick, not the same each time; 3.85 is
+  // the middle. Its tilt decides when the next turned orb is met (Dash, tick 9966). GDLM_DASHTURN=0 = eased to a quarter turn
+  const DASHTURN = ENV.GDLM_DASHTURN !== "0";
+  // an orb turned off the grid is touched by its turned box and the player's turned box, both ways (as hazards): the full
+  // Hellgate's first GD run (2026-12-23) took three -45 degree dash orbs 5-9 ticks after the bounding-box test did, and died at
+  // 96% on it. PHYSICS.md "Turned orbs". GDLM_ORB_OBB=0 = the bounding box
+  const ORB_OBB = ENV.GDLM_ORB_OBB !== "0";
+  // a cube that jumps off a slope climbing faster than the jump is pushed along the slope's line with its own jump speed, falling away by
+  // gravity a tick at a time; the slope neither lands it nor launches it (27483789, tick 2906: a mini cube upside down at 2x under a slope
+  // of 2 up per 1, jump -10.442 against the slope's -14.349, 19 ticks on the line, off it at -6.572). GDLM_JUMPPIN=0 = landed every tick
+  const JUMPPIN = ENV.GDLM_JUMPPIN !== "0";
+  // the wave meets a turned portal with its square TURNED along its flight (45 degrees, 63.4 mini; level when it slides): in GD
+  // (probe plays 2026-12-12) Deadlocked's 2x portal at 41 degrees (tick 4282) and Fingerdash's 1x portals at 44 and 30 degrees
+  // (ticks 14937, 15947) and its mini portal at 38 degrees (tick 14939) are taken a tick after / before the sim's upright
+  // square took them; a turned square of half 4.65-4.85 fits all four (upright: none), but the ship portal at 46
+  // degrees beside that 2x portal, taken the tick after it in GD (tick 4282, 2026-12-24), needs 4.87, and its next
+  // tick (4283: the mini portal at 45 degrees with it, the same tick) 4.92, so 4.92; the mini wave at 63.4 degrees
+  // needs 2.95-5.35 (Deadlocked's cube portal at 53 degrees, tick 848, replay 7) and under 2.98 (Fingerdash's 2x portal
+  // at -39 degrees, tick 15411, 2026-12-24), so 4.92 x 0.6 = 2.952.
+  // Since the wave's turn is known (WAVETURN, 2026-12-25) the plain halves 5 and 3 fit every one of them, and Theory of Everything 2
+  // agrees longer with the game; 4.92 / 2.952 made up for a square turned at once. GDLM_WAVEPORTAL=old = the upright square of the wave's half
+  const WAVE_PORTAL = ENV.GDLM_WAVEPORTAL !== "old";
+  // a size portal taken this tick does not change the box the other portals of the tick meet: Fingerdash in GD (probe play
+  // 2026-12-12, tick 18531) took a 1x portal beside a normal-size portal a tick after the sim, whose new normal box reached it
+  // first. GDLM_PORTALSIZE=old = the new size at once
+  const PORTAL_SIZE0 = ENV.GDLM_PORTALSIZE !== "old";
+  // ...nor does a mode portal: Fingerdash in GD (probe play 2026-12-24, tick 17545), a spider meets a wave, a mini and a 1x portal
+  // standing together and takes all three on one tick; the sim's wave, a third of the spider's width, took the other two 2 and 6 ticks
+  // later. EITHER box counts (but for a wave turned cube or robot, WAVELAND: its own small box; Geometrical
+  // Dominator's and Deadlocked's waves turned UFO and ship take the mini portal beside them by the new, bigger box), the old mode's and the new one's (Geometrical Dominator 19321, Deadlocked 4283: the old one alone took
+  // portals late there). GDLM_PORTALMODE=old = the new mode's box only
+  // (CUSTOMFIRST: a press goes to a toggle orb before any other; BALLPORTAL: a ball meets a turned portal with its box turned like it)
+  const TOGGLEKEEP = ENV.GDLM_TOGGLEKEEP !== "0";
+  const CUSTOMFIRST = ENV.GDLM_CUSTOMFIRST === "0" ? 0 : ENV.GDLM_CUSTOMFIRST === "1" ? 2 : 1;
+  const BALLPORTAL = ENV.GDLM_BALLPORTAL !== "old";
+  const PORTAL_MODE0 = ENV.GDLM_PORTALMODE !== "old";
+  // a cube in the air meets a turned portal with its own box turned as the cube is: Deadlocked's teleport at -46 degrees is taken a tick
+  // later than the upright box has it, Dash's spider portal (turned by a trigger) is missed (both played in GD 2026-12-24,
+  // knowledge/mains/gdruns). Open: a ball's spin (Deadlocked 8991: a flipped mini ball takes a 1x portal at 53 degrees 6 ticks later in
+  // GD). GDLM_PORTALSPIN=0 = the cube's upright box
+  const PORTAL_SPIN = ENV.GDLM_PORTALSPIN !== "0";
+  const PORTAL_EDGE = ENV.GDLM_PORTALEDGE !== "0";   // on since 2026-12-13: Forest #4 in GD (ladder starts lab) teleports up through a 747 met edge to edge; GDLM_PORTALEDGE=0 = off
+  const SLOPEPUSH = ENV.GDLM_SLOPEPUSH !== "0";
+  const WAVEPBOX = ENV.GDLM_WAVEPBOX !== "0";
+  const WAVE_PK = +(ENV.GDLM_WAVEPK || (ENV.GDLM_WAVETURN === "0" ? 4.92 : 5)), WAVE_PKM = +(ENV.GDLM_WAVEPKM || (ENV.GDLM_WAVETURN === "0" ? 2.952 : 3)), FORCECIRCLE = ENV.GDLM_FORCECIRCLE !== "0";
+  // fix-radius saws (kA39 on): GDLM_SAWPAD units added to half the player + the radius, GDLM_SAWRK a factor on the radius
+  // (GLUNGUS run 7, 2026-12-17: GD killed a ship 62.55 from a 1.447-scaled 1705, 15 + 46.74 = 61.74 in the sim)
+  const DYNFRAME = ENV.GDLM_DYNFRAME === "1";
+  // 441 "spawn ordered": each trigger of the group starts its x distance from the first one later, at 1x speed (116662608 in GD, 2026-12-26, ticks
+  // 493-690: a board tilts and sinks 6 under the cube, its way back 45 units on starts 34.66 ticks later, to 0.001; rounded it is 0.07 off). GDLM_SPAWNDELAY=0 = all at once
+  const SPAWNDELAY = ENV.GDLM_SPAWNDELAY !== "0";
+  const SPAWNORD = ENV.GDLM_SPAWNORD === "1";
+  // GDLM_ROOMS=1 (GLUNGUS minigame rooms, 2026-12-18; knowledge/levels/glungus_rooms.md): a spawn's delay (63) holds back
+  // what its group does AT ONCE -- a teleport, a random pick, a pickup, an item compare, a further spawn -- until the delay is
+  // up (the sim ran them the tick they were spawned: GLUNGUS's hub ran every room's teleports in one tick), and a toggle acts
+  // the moment it fires, so later triggers of the same chain in the group it switched off do not fire (GD: toggleGroup
+  // inside the spawn loop). Off: the old way.
+  const ROOMS = ENV.GDLM_ROOMS === "1";
+  // the options trigger's key 199 is player 2's button (1 = off, -1 = on again), as 165 is player 1's: Crystal drops 152750722 turns player 1
+  // off before its dual portal, both off right after it and both on again; player 2 kept player 1's "off" for good here and could not jump.
+  // UNMEASURED in GD. GDLM_CTL2=0 = player 2 starts with player 1's lock and 199 does nothing
+  const CTL2 = ENV.GDLM_CTL2 !== "0";
+  const INSTANT = new Set(["spawn", "tp", "arandom", "random", "pickup", "icount", "icmp", "iedit", "options", "end", "stop", "toggle", "ring", "gravmod", "seq"]);
+  const FIRETRACE = ENV.GDLM_FIRETRACE ? ENV.GDLM_FIRETRACE.split(",").map(Number) : null;   // debug: every trigger fired in [from,to] ticks
+  const SAW_PAD = +(ENV.GDLM_SAWPAD || 0), SAW_RK = ENV.GDLM_SAWRK ? +ENV.GDLM_SAWRK : 1;
+  // a D block armed (1755), a floor or roof that a trigger moves faster than a unit a tick still carries the wave (Just Stuff Happening,
+  // block 144: a row rising up to 2.8 a tick under a mini wave with a D block that follows it; the sim let the row overtake its centre
+  // and killed it). UNMEASURED in GD: from the level's own design. GDLM_WAVELIFT=0 = it dies in the row
+  const WAVELIFT = ENV.GDLM_WAVELIFT !== "0";
+  // a teleport portal (747) that puts a player outside a flying band leaves him there: he is not pressed to its edge until he has been
+  // inside it again. Rever Au Fond (108855943, block 319): 1015 up, a static camera 0.06 of a unit on brings the band after him;
+  // keep it moving (152388952, block 17): out at the bottom of the view and in again over its top, a spider, whose fall then ends on the
+  // next platform (pressed to the band's roof he fell short of it). UNMEASURED in GD: from the two designs. GDLM_TPBAND=0 = pressed
+  const TPBAND = ENV.GDLM_TPBAND !== "0";
+  const WAVELAND = ENV.GDLM_WAVELAND !== "0";   // a wave turning cube / robot over a block (waveLands)
+  // a player made a ship this tick has no turn yet: it meets the other turned portals upright (37187779 in GD, 2026-12-25, tick 6578: a mini cube
+  // turned 38 degrees meets a ship portal and a 1x portal turned 24 degrees at one spot, and has the 1x speed the same tick).
+  // GDLM_SHIPFRESH=0 = with the turn it had before
+  const SHIPFRESH = ENV.GDLM_SHIPFRESH !== "0";
+  // a cube set on a slope this tick meets a turned portal where it was before the slope lifted it (104679338 in GD, 2026-12-26, tick 355: 1.0 lower,
+  // 0.4 clear of a speed portal its lifted box is 0.04 into; it has the speed a tick later). GDLM_PORTALSLOPE=0 = at the lifted height
+  const PORTALSLOPE = ENV.GDLM_PORTALSLOPE === undefined ? 1 : +ENV.GDLM_PORTALSLOPE; let movedY = 0;
+  const touchingP = (s, b) => {
+    if (PORTAL_MODE0 && s.mode0 !== undefined && s.mode0 !== s.mode) { const m = s.mode; s.mode = s.mode0; const r = touchingP(s, b); s.mode = m; if (r || WAVELAND && s.mode0 === "wave" && (m === "cube" || m === "robot")) return r; }
+    if (PORTAL_SIZE0 && s.mini0 !== undefined && s.mini0 !== s.mini && b.kind !== "size") { const m = s.mini; s.mini = s.mini0; const r = touchingP(s, b); s.mini = m; return r; }
+    // GDLM_PORTALEDGE=1 (experiment, 2026-12-13): a portal touched edge to edge counts, as cocos2d's intersectsRect does
+    // (Forest #4 starts on the ground over a 747 whose box ends exactly at y 0)
+    if (PORTAL_EDGE && !b.obb) { const k = halfOf(s); if (s.x - k <= b.x1 && b.x0 <= s.x + k && s.y - k <= b.y1 && b.y0 <= s.y + k) return true; }
+    if (PORTAL_SPIN && b.obb && (s.mode === "cube" || (s.mode === "ship" && SHIPTURN !== 1 && !(SHIPFRESH && s.mode0 !== undefined && s.mode0 !== "ship"))) && s.rot) return touching(s, b) && obbHit2(b, s.x, PORTALSLOPE && s.mode === "cube" && s.onSlope && (PORTALSLOPE === 2 || s.slT === undefined) ? movedY : s.y, halfOf(s), s.rot);
+    // a ball rolls: its box's turn at a turned portal is not known here. Deadlocked in GD (probe play 2026-12-24, tick 8997): a mini ball
+    // took a 1x speed portal turned 53 degrees with its centre 8.74 over the portal's long side, not at 9.85: half a ball, no corner
+    // reaching out (an upright box would be 12.6). ONE sample. GDLM_BALLPORTAL=old = the upright box
+    if (BALLPORTAL && s.mode === "ball" && PORTAL_OBB && b.obb) return touching(s, b) && obbHit2(b, s.x, s.y, halfOf(s), BALLSPIN ? s.rot : b.o.rot || 0);
+    if (!(WAVE_PORTAL && s.mode === "wave" && s.vy && PORTAL_OBB && b.obb)) return touching(s, b) && (!PORTAL_OBB || !b.obb || obbHit2(b, s.x, s.y, halfOf(s), 0));
+    const k = s.mini ? WAVE_PKM : WAVE_PK, rot = WAVETURN ? s.rot : (s.mini ? 63.435 : 45) * (s.vy * s.grav < 0 ? 1 : -1), e = k * (Math.abs(Math.cos(rot * Math.PI / 180)) + Math.abs(Math.sin(rot * Math.PI / 180)));
+    // GD asks the two upright boxes first, the wave's own one unturned (3013070 in GD, tick 12188: a normal gravity portal turned one
+    // degree taken two ticks after the wave's turned corner reached it). GDLM_WAVEPBOX=0 = the box round the turned square
+    const f = WAVEPBOX ? k : e;
+    return ov(s.x - f, s.x + f, s.y - f, s.y + f, b) && obbHit2(b, s.x, s.y, k, rot);
+  };
+  // a ship meets a pad where its own step took it, before a block under it puts it back on top or takes it along, and is thrown from there: Dreams
+  // (141079854 in GD, 2026-12-25, tick 5960, riding a sinking block) a tick later, from 0.016 under the block's top line; PASSING BY (150599400, tick
+  // 6908, landing) a pad level with the block's edge that the landed ship does not reach. GDLM_PADSHIP=0 = from the block's top
+  const PADSHIP = ENV.GDLM_PADSHIP !== "0";
+  // a pad turned off the grid is met by its turned box and the player's, as a turned portal is (Spectral Mansion 151331147 in GD, 2026-12-25: a
+  // yellow pad turned 2 degrees takes a falling mini cube on tick 4; the box around it a tick earlier). GDLM_PADOBB=0 = the box around it
+  const PADOBB = ENV.GDLM_PADOBB !== "0";
+  const padHit = (s, b) => !PADOBB || !b.obb || obbHit2(b, s.x, s.y, halfOf(s), s.mode === "cube" || s.mode === "ball" || s.mode === "ship" ? s.rot : 0);
+  // Orbs: GD tests the player's box where it was at the end of the previous tick; for an orb turned
+  // off the grid it asks the oriented boxes, the player's turned by its spin (gdsolver measured
+  // both: GJBaseGameLayer::collisionCheckObjects). Upright orbs are a plain box test.
+  // The wave keeps an unturned square of half 6.
+  function orbTouch(px, py, rot, s, b) {
+    if (s.mode === "wave") return ov(px - 6, px + 6, py - 6, py + 6, b);
+    const k = halfOf(s), t = (rot || 0) * Math.PI / 180, c = Math.abs(Math.cos(t)), si = Math.abs(Math.sin(t));
+    const hw = (b.x1 - b.x0) / 2, hh = (b.y1 - b.y0) / 2, dx = px - (b.x0 + b.x1) / 2, dy = py - (b.y0 + b.y1) / 2;
+    // boxes that only touch count, as cocos2d's intersectsRect does (Base After Base in GD, 2026-12-24, tick 5568: a player's right side
+    // exactly on an orb's left side, x 7251, took it; the sim a tick later). GDLM_ORBEDGE=0 = they must overlap
+    if (b.outer) return obbHit2(b, px, py, k, rot);
+    if (!((b.o.rot || 0) % 90)) return ORBEDGE ? px - k <= b.x1 && b.x0 <= px + k && py - k <= b.y1 && b.y0 <= py + k : ov(px - k, px + k, py - k, py + k, b);
+    if (ORB_OBB && b.obb) return obbHit2(b, px, py, k, rot);
+    const ext = k * (c + si);                         // the turned square on the world axes
+    if (Math.abs(dx) >= hw + ext || Math.abs(dy) >= hh + ext) return false;
+    const ct = Math.cos(t), st = Math.sin(t);         // the orb on the player's own axes
+    const lx = dx * ct + dy * st, ly = -dx * st + dy * ct, oe = hw * c + hh * si;
+    return Math.abs(lx) < k + oe && Math.abs(ly) < k + oe;
+  }
+
+  // a hazard turned off the grid, against the player's square: SAT on the box's two axes and the
+  // world's (gdsolver measured that GD kills by the turned box, not the box around it: lv20 wave vs a
+  // spike at -63 degrees, and a rig of spikes at 15/30/45/63)
+  function obbHit(b, px, py, k) {
+    const o = b.obb, dx = px - o.cx - (b.mx || 0), dy = py - o.cy - (b.my || 0);
+    const r = k * (Math.abs(o.c) + Math.abs(o.s));
+    const lx = dx * o.c + dy * o.s, ly = -dx * o.s + dy * o.c;
+    if (Math.abs(lx) >= o.hw + r || Math.abs(ly) >= o.hh + r) return false;
+    const ex = o.hw * Math.abs(o.c) + o.hh * Math.abs(o.s), ey = o.hw * Math.abs(o.s) + o.hh * Math.abs(o.c);
+    return Math.abs(dx) < ex + k && Math.abs(dy) < ey + k;
+  }
+
+  // GD: a turned hazard (m_shouldUseOuterOb) kills only when the two oriented boxes overlap both ways (OBB2D::overlaps1Way on
+  // each), the player's box turned by its own rotation (GJBaseGameLayer::checkCollisions' hazard pass, 2.2081 decompile)
+  function obbHit2(b, px, py, k, rot) {
+    const o = b.obb, cx = o.cx + (b.mx || 0), cy = o.cy + (b.my || 0);
+    const t = -(rot || 0) * Math.PI / 180, pc = Math.cos(t), ps = Math.sin(t);
+    const dx = px - cx, dy = py - cy;
+    const axes = [[o.c, o.s], [-o.s, o.c], [pc, ps], [-ps, pc]];
+    const A = [[o.c * o.hw, o.s * o.hw], [-o.s * o.hh, o.c * o.hh]], B = [[pc * k, ps * k], [-ps * k, pc * k]];
+    for (const [ax, ay] of axes) {
+      const ra = Math.abs(A[0][0] * ax + A[0][1] * ay) + Math.abs(A[1][0] * ax + A[1][1] * ay);
+      const rb = Math.abs(B[0][0] * ax + B[0][1] * ay) + Math.abs(B[1][0] * ax + B[1][1] * ay);
+      if (Math.abs(dx * ax + dy * ay) >= ra + rb) return false;
+    }
+    return true;
+  }
+
+  // slope surface height under the player (floor slopes only)
+  // A floor slope under a player: the foot sits on the surface at the player's x + 15 tan(angle / 2) -- the lowest corner of
+  // the box once GD turns it to the slope's angle (gdsolver measured 6.213 on a 45-degree and 3.541 on a 2:1 slope; GD's
+  // collidedWithSlopeInternal: line under the centre + half / cos(angle), the same thing; the user's GDLM 52 probe log,
+  // 2026-11-26: the climb starts 6.2 before the slope and tops out 6.2 before its end). The player rides the slope until
+  // that point leaves the slope's x range (null past the top: the launch, see LAUNCH below). half given = the old corner
+  // rule (a box corner at x +- half), still used by the wave's own tests. GDLM_SLOPE=old: the corner rule for everything.
+  const SLOPE_OLD = typeof process !== "undefined" && process.env && process.env.GDLM_SLOPE === "old";
+  const WAVE_SLIDE_OLD = typeof process !== "undefined" && process.env && process.env.GDLM_WAVE_SLIDE === "old";
+  // ph = the player's half size for GD's rule (a mini cube: 9; MEASURED 2026-11-26, the auto beat lab's probe log, tick
+  // 2482: a mini cube landing on a 45-degree slope sits 9 + 9 tan 22.5 over the line)
+  function slopeTop(b, xc, half, ph) {
+    const gd = half === undefined && !SLOPE_OLD;
+    const k = half === undefined ? (gd ? (ph || 15) * Math.tan(Math.atan(b.rise) / 2) : 15) : half;
+    if (b.up > 0) { const px = gd ? xc + k : Math.min(xc + k, b.x1); return px < b.x0 || px > b.x1 ? (px < b.x0 && !gd ? null : px < b.x0 ? b.y0 - (b.x0 - px) * b.rise : null) : b.y0 + (px - b.x0) * b.rise; }
+    const px = gd ? xc - k : Math.max(xc - k, b.x0); return px > b.x1 || px < b.x0 ? (px > b.x1 && !gd ? null : px > b.x1 ? b.y0 - (px - b.x1) * b.rise : ENV.GDLM_DESC_TOP === "1" ? b.y1 : null) : b.y0 + (b.x1 - px) * b.rise;
+  }
+  // leaving a floor slope over its top launches the player like a pad (y moves with the old speed that tick, then vy is set):
+  // gdsolver measured 7.405 for a 45-degree and 3.999 for a 2:1 slope at 1x (the GDLM 52 probe log: 7.405); other slopes
+  // both 1x numbers are 0.25 x launchOff at its 0.4 floor (0.741, 0.400): GD adds a quarter of the slope launch. After a long ride a
+  // cube would then get up to 1.85; no GD log has that jump yet, so only the ball (below) uses the full form
+  // interpolated in the rise, other speeds scaled with x speed (UNMEASURED)
+  const SPSLOPE = ENV.GDLM_SPSLOPE !== "0", BALLCARRY = ENV.GDLM_BALLCARRY !== "0", SLOPEKEY = ENV.GDLM_SLOPEKEY !== "0";
+  const CEILHEAD = ENV.GDLM_CEILHEAD !== "0";
+  // an upside-down ball thrown up past the foot of a rising floor slope, faster than the slope climbs, is lifted out of it the tick its box
+  // meets the slope, onto h / cos(angle) over the slope's line carried on past its foot, and keeps its speed (28179535 in GD, 2026-12-25,
+  // tick 12292: a mini ball, y 183.792 = the line at 171.064 + 9 x 1.414; the sim went by at 182.970). GDLM_HEADPUSH=0 = it goes by
+  const HEADPUSH = ENV.GDLM_HEADPUSH !== "0";
+  function headPush(s, b, h, sp) {
+    const climb = sp.x * b.rise * b.up;
+    if (!(s.vy > 0) || climb <= 0 || s.vy * 0.9 <= climb) return;
+    const y = b.y0 + (s.x - b.x0) * b.rise + h * Math.hypot(1, b.rise);
+    if (s.y < y) s.y = y;
+  }
+  const FLIPWAVE = ENV.GDLM_FLIPWAVE !== "0", FLIPHEAD = ENV.GDLM_FLIPHEAD !== "0", BEHINDSLOPE = ENV.GDLM_BEHINDSLOPE !== "0";
+  // three slope cases from the second round of main levels in GD (2026-12-24; PHYSICS.md "What the main levels played in GD showed")
+  const JUMPEDGE = ENV.GDLM_JUMPEDGE !== "0", MINICEIL = ENV.GDLM_MINICEIL !== "0", UFOFOOT = ENV.GDLM_UFOFOOT !== "0";
+  // GD puts a player on the ground back on it BEFORE its pads and portals, so the tick's gravity step is lost there and kept on a block:
+  // all 32 yellow pads taken standing in the 22 main levels in GD (2026-12-24) moved 0 from the ground (15) and -0.049 from a block (17),
+  // and the 24 gravity portals the same way. GDLM_FLOORSTEP=0 = the step kept on the ground too
+  const ORBEDGE = ENV.GDLM_ORBEDGE !== "0";
+  const BALLPAD = ENV.GDLM_BALLPAD !== "0";
+  const FLOORSTEP = ENV.GDLM_FLOORSTEP !== "0";
+  // GD's playerIsFallingBugged in dual (m_unkA99, set by toggleDualMode): the UPRIGHT player's test is turned round too, so with
+  // the gravity bug left in, both players count as falling only past 2g downwards. Hexagon Force's second ship (probe log
+  // 2026-12-24, step 8483: held at vy -1.911 it pulls 0.086 a tick, not 0.108; dead at 8809 as in GD). GDLM_DUALFALL=0 = old.
+  const DUALFALL = ENV.GDLM_DUALFALL !== "0";
+  const DUALFREE = ENV.GDLM_DUALFREE !== "0";   // a dual portal in free mode (key 111) sets no band: lib/dual.js setBand
+  // three more from the same runs, played again with new routes (2026-12-24, PHYSICS.md "What the main levels played in GD showed"):
+  // NAJLAND: landing on a "no auto jump" block (1813) with the button down drops the hold, no jump until it is let go (Fingerdash,
+  // tick 7412; not with a "flip on head hit" 2866 armed beside it: Dash, tick 3192, a held landing on the ceiling jumped at once); HHEAD: under an H block (1859) a head is stopped where the BOX meets the underside, not where the kill box does (Dash,
+  // tick 2627: a mini cube held 9 under the face); VTIP: an upside-down ship / ball that comes down a falling ceiling slope onto the
+  // tip where a rising one starts is not lifted onto the rising one early (Hexagon Force, tick 8714). GDLM_<name>=0 = off
+  const NAJLAND = ENV.GDLM_NAJLAND !== "0", HHEAD = ENV.GDLM_HHEAD !== "0", VTIP = ENV.GDLM_VTIP !== "0";
+  // a "no auto jump" block (1813) set into the surface he lands on is touched edge on edge (151575889 in GD, 2026-12-25, tick 1855: an upside-down
+  // cube held onto a ceiling with one in it does not jump). GDLM_NAJEDGE=0 = only by overlapping it
+  const NAJEDGE = ENV.GDLM_NAJEDGE !== "0", MODOBB = ENV.GDLM_MODOBB !== "0", SHRINKCUBE = ENV.GDLM_SHRINKCUBE !== "0",
+    modTouch = (s, b) => (NAJEDGE && b.d.mod === "noAutoJump" && !b.obb ? touchingEdge(s, b) : touching(s, b) && (!MODOBB || !b.obb || b.d.mod !== "stopDash" || !s.dashing || obbHit2(b, s.x, s.y, halfOf(s), s.dashDeg || 0)));
+  const onFloor = s => FLOORSTEP && s.grounded && s.grav === 1 && s.y - halfOf(s) < 1e-6;
+  const CEILSEAM = ENV.GDLM_CEILSEAM !== "0", TIPPUSH = ENV.GDLM_TIPPUSH !== "0";
+  // a mini upside-down cube does too: 9 / cos(angle) under a climbing 2:1 line, up it with vy 0 until the flat ceiling after it (9229228 in GD,
+  // 2026-12-25, ticks 967-973). A full-size one too (43537990, 6813; 44063088, 806). GDLM_UDSTICK=0 = it lets go and falls up after the line
+  const UDSTICK = ENV.GDLM_UDSTICK !== "0";
+  const CEILSTICK = ENV.GDLM_CEILSTICK !== "0";   // an upside-down spider holds on to a climbing ceiling slope
+  const WAVERIDE = ENV.GDLM_WAVERIDE !== "0";
+  // a wave flying down along a falling 45-degree floor slope keeps its speed: Theory of Everything 2 in GD (2026-12-25, ticks 13963-13977)
+  // has vy -6.457 all the way down, and the ship portal at its foot hands the ship a quarter of it (-1.614); the sim had it at 0.
+  // GDLM_WAVEPARALLEL=0 = no speed there
+  // ...and one flying up along a rising slope as steep as its own way keeps its speed too, and is not riding it: a mini wave on a 2:1 slope has vy 6.457
+  // all the way, the UFO portal hands on a quarter of that (1.614), and he is thrown off the slope's top as one who has just come onto it
+  // (91791295 in GD, 2026-12-26, ticks 5811-5818, second player). GDLM_WAVEALONG=0 = the slope's own climb
+  const WAVEALONG = ENV.GDLM_WAVEALONG !== "0";
+  function alongWave(s, y, vy) { if (WAVEALONG && vy > 0 && Math.abs(s.y - y) < 0.05) { s.vy = vy; s.onSlope = false; } }
+  const WAVEPARALLEL = ENV.GDLM_WAVEPARALLEL !== "0";
+  // the flat underside of a FLOOR slope is a ceiling for an upside-down player below it: Theory of Everything 2 in GD (2026-12-25, ticks
+  // 9343-9346), an upside-down mini ship is stopped 9 under a 45-degree slope's bottom edge, vy 0; the sim let it fly up into the slope.
+  // The other modes by the same rule, UNMEASURED. GDLM_SLOPEUNDER=0 = straight through
+  // ...and the flat top of a CEILING slope is a floor for an upright player above it (76421638 in GD, 2026-12-26, ticks 1295-1308: a cube falling onto a
+  // half-size 2:1 one stands on it, vy 0; the sim pushed it down under the slope's line). GDLM_SLOPEOVER=0 = pushed down
+  // within a landing's 10 of its top, as a block (tick 1457: feet 2.8 under it, met from the side)
+  const SLOPEOVER = ENV.GDLM_SLOPEOVER !== "0";
+  // the peak of CUBETIP counts from a unit before it: a cube 0.39 short of it and 0.04 under the slope's line falls on, and is held level at the top the
+  // tick after (91446593 in GD, 2026-12-26, ticks 1021-1022). ONE sample; the nearest catches on the line itself are 4.1 short. Off until the main levels and
+  // the community plays have been run with it on the PC: GDLM_TIPNEAR=1 = on
+  const TIPNEAR = ENV.GDLM_TIPNEAR === "1" ? 1 : 0;
+  // read once here, not on every tick
+  const DESCTOP = ENV.GDLM_DESC_TOP !== "0";
+  const K_BALLSLOPETAP = ENV.GDLM_BALLSLOPETAP !== "old";
+  const K_BALLHELD = ENV.GDLM_BALLHELD !== "old";
+  const K_COYOTE_FIX = ENV.GDLM_COYOTE_FIX !== "0";
+  const K_COYOTE_AWAY = ENV.GDLM_COYOTE_AWAY !== "old";
+  const K_GROW_STOP = ENV.GDLM_GROW_STOP !== "old";
+  // a mini cube that comes down over a rising slope's peak, its middle already past it, stands on the peak's level once its feet are a unit under it
+  // (76421638 in GD, 2026-12-26, tick 999: feet 0.23 under and it falls on, 1.62 under and it is set level, vy 0, with only 0.01 of its box still over
+  // the slope; it jumps on the next tick). GDLM_PEAKTOP=0 = it falls past, =2 = every cube
+  const PEAKTOP = ENV.GDLM_PEAKTOP === undefined ? 1 : +ENV.GDLM_PEAKTOP;
+  function overPeak(s, b, m, h, py0) {
+    if (!PEAKTOP || m !== "cube" || !(s.mini || PEAKTOP === 2) || b.up < 0 || b.ceil || s.grav !== 1 || s.vy >= 0 || s.x < b.x1 || s.x - h >= b.x1) return;
+    if (s.y - h > b.y1 - 1 || py0 - h < b.y1 - (LAND || 10)) return;
+    s.y = b.y1 + h; s.vy = 0; s.grounded = true; s.onSlope = true; s.slopeRise = b.rise; s.slopeI = b.i;   // still on the slope: the jump has a quarter of its launch on top (8.818, not 8.496)
+  }
+  function overFlat(s, b, m, h, py0) {
+    if (!SLOPEOVER || s.grav !== 1 || m === "wave" || s.vy > 0 || (FLY[m] ? py0 : s.y) - h < b.y1 - (FLY[m] ? 0.5 : LAND || 10)) return false;   // (a flyer beside it may be on its way under it: 75191065, 3522)
+    s.y = b.y1 + h; s.vy = 0; s.grounded = true; s.onSlope = false; return true;
+  }
+  const SLOPEUNDER = ENV.GDLM_SLOPEUNDER !== "0";
+  // THE THIRD PLAY OF THE FULL HELLGATE IN GD (probe 2026-12-23, attempt 1798035837600; PHYSICS.md "A slope's tip"):
+  // SHIPTIP: a ship that meets a 45-degree slope only past its end, on the very tip (a floor peak from above, tick 14173; a
+  //   ceiling point from below, tick 22995), is held level with the tip one tick and thrown off it the next at +-2.222 (the
+  //   launch's 0.4 floor); a tip less than 1 unit deep does not count yet. The sim slid on, and the ship ended 34 units off.
+  const CEILPUSH = ENV.GDLM_CEILPUSH !== "0";   // a sinking ceiling pushes a flyer down (flying blocks, below)
+  // ... but only as far as a move trigger moved the block (b.ty): one an AREA move (3006) shifts leaves the flyer alone, as a still block
+  // does (500 Cigarettes 137706235 in GD 2026-12-25, tick 6404: a mini ship rises on past it at 4.733, the sim had lifted it; The Other
+  // Side 152343286, tick 7848: a swing under one keeps -0.116, the sim gave it -1.0). GDLM_AREAPUSH=1 = both kinds, as before
+  const AREAEASE_OLD = ENV.GDLM_AREAEASE === "old";
+  const AREAPUSH = ENV.GDLM_AREAPUSH === "1";
+  const SLOPENEAR = ENV.GDLM_SLOPENEAR !== "0";   // a falling player just over a falling slope's line is pulled down onto it (floor slopes, below)
+  const DESCHOLD = ENV.GDLM_DESCHOLD !== "0";   // held at a falling slope's high end until the middle is past it (floor slopes, below)
+  const HARMNOW = ENV.GDLM_HARMNOW !== "0";   // an H block met on the same tick as its block already saves the head (before the solids, below)
+  // such a cube near the top of its jump (under 4 up) stands on the block, so a held button jumps on the next tick (152554545, tick 1375,
+  // vy 2.608); 14 and 17 ticks after its take-off, at 9.3 and 6.8, it flies on (151575889, 27483789): the cut between is a guess. GDLM_LIFTJUMP=0
+  const LIFTJUMP = ENV.GDLM_LIFTJUMP !== "0";
+  const CUBERISE = ENV.GDLM_CUBERISE !== "0";   // a rising cube is lifted onto a moved block's top just over its feet (solids, below)
+  const UFOSLOPEFLAP = ENV.GDLM_UFOSLOPEFLAP !== "0";   // a UFO's flap off a rising slope (the flap, below)
+  const UDVTIP = ENV.GDLM_UDVTIP !== "0";   // an upside-down cube at the point of two ceiling slopes (ceiling slopes, below)
+  // a UFO under a falling ceiling slope is the ship (75191065 in GD, 2026-12-25, ticks 3522-3525): let go it follows the line from vy -2, and off
+  // the slope's low end it is launched down (-3.919 = launchOff to the digit). GDLM_UFOCEIL2=0 = it keeps its own vy and is not launched
+  const UFOCEIL2 = ENV.GDLM_UFOCEIL2 !== "0";
+  // a spider that rides a slope into a teleport portal comes out with vy 0: the ride is no speed of its own (28794068 in GD, 2026-12-25, tick
+  // 4435; other modes unmeasured). GDLM_TPSLOPE=0 = the slope's speed kept
+  const UDROBOT = ENV.GDLM_UDROBOT !== "0";   // an upside-down robot on ceiling slopes (ceiling slopes, below)
+  const UFOTOGGLE = ENV.GDLM_UFOTOGGLE !== "0";   // a UFO's press on a toggle orb goes on to the next orb (orbs, below)
+  const BALLDOWN = ENV.GDLM_BALLDOWN !== "0";   // an upright ball falling beside a falling ceiling slope (ceiling slopes, below)
+  // the cube by the same rule (151677971 in GD, 2026-12-26, ticks 3006-3018: beside a 4:1 slope, 5.19 down a tick with its own vy; the sim
+  // let it fall on into it). GDLM_CUBEDOWN=0 = the box's corner decides
+  const CUBEDOWN = ENV.GDLM_CUBEDOWN !== "0";
+  const TPSLOPE = ENV.GDLM_TPSLOPE !== "0";
+  const GROWSHIP = ENV.GDLM_GROWSHIP !== "0";   // ...and a ship on a floor (The Massacre 75379535 tick 19945, Thermodynamix 76661488 tick 11514 in GD, 2026-12-25); 0 = left 6 in it
+  const CUBESTAND = ENV.GDLM_CUBESTAND !== "0";   // a spider that turns into a cube on a block is stood up the same tick (mode portals, below)
+  function standTaller(s, h, body) {   // h = the half height it stood with
+    for (const q of body) if (q.kind === "solid" && Math.abs(s.grav === 1 ? s.y - h - q.y1 : q.y0 - s.y - h) < 0.01 && q.x1 > s.x - h && q.x0 < s.x + h) { s.y += s.grav * (halfOf(s) - h); return; }
+  }
+  // A WAVE THAT TURNS CUBE OR ROBOT WITH ITS NEW FEET IN A BLOCK'S TOP STANDS ON IT THE SAME TICK, the other portals of that tick still met with
+  // the wave's small box (3325797 tick 11489: feet 9.9 under the top, the 2x portal beside it a tick later; 152803582 tick 9498: a robot, 10.7 under,
+  // 8.7 the tick before, the 1x portal a tick later; GD, 2026-12-25). Rising waves UNMEASURED. GDLM_WAVELAND=0 = a tick later, portals by the new box
+  function waveLands(s, py0, body) {
+    const k = halfOf(s), g = s.grav; if ((s.y - py0) * g > 0) { if (!WAVELIFT || s.vy !== 0) return; py0 = s.y; }   // carried up by a rising floor: he stands on it all the same
+    let best = -Infinity;   // the highest of them (a thin line standing up beside the floor's)
+    for (const q of body) if (q.kind === "solid" && q.x1 > s.x - k && q.x0 < s.x + k) {
+      const top = g === 1 ? q.y1 : -q.y0;
+      if (s.y * g > top && s.y * g - k < top && py0 * g - k >= top - 10) best = Math.max(best, top);
+    }
+    if (best > -Infinity) { s.y = (best + k) * g; s.vy = 0; s.grounded = true; }
+  }
+  const GROWSTAND = ENV.GDLM_GROWSTAND !== "0";   // a standing cube that grows is stood up the same tick (size portals, below)
+  const GROWPAD = ENV.GDLM_GROWPAD !== "0";   // a pad only the grown cube reaches waits a tick (pads, below)
+  const PADSLOPE = ENV.GDLM_PADSLOPE !== "0";   // a pad taken while riding a slope starts from where gravity left him (pads, below)
+  const SLOPESLOW = ENV.GDLM_SLOPESLOW !== "0";   // a cube falling slower than a falling slope goes down is not caught by it (floor slopes, below)
+  const SINKSNAP = ENV.GDLM_SINKSNAP !== "0";   // ... unless it sinks by 0.11 a tick or more: 152554545 in GD, tick 5366, a UFO not lifted onto one that sinks 0.112 (=0: 0.2)
+  const RISESNAP = ENV.GDLM_RISESNAP !== "0";   // a rising flyer is lifted onto a top just over its feet (flying blocks, below)
+  // ... but not beside a block that goes away from him: Fire #5 (27448202) in GD 2026-12-25, tick 2940: a ship rising at 4.9 beside a block pile
+  // SINKING 0.26 a tick, feet 4.8 under its top, was not lifted and died on the hazard under the top; the sim had put it on top. The cut at 0.2
+  // is a guess: Fingerdash's platforms sink 0.1 a tick near its lift (tick 18160), which way they went just then is unchecked. GDLM_RISEUP=0 = any moved block lifts
+  const RISEUP = ENV.GDLM_RISEUP !== "0";
+  const CUBETIPFLAT = ENV.GDLM_CUBETIPFLAT !== "0";
+  // a robot held in its hover that a gravity portal turns over has one more tick of it, then gravity pulls (152685340 in GD, ticks 12200-12202:
+  // vy 2.808, 2.808, 3.003). GDLM_HOVERFLIP=0 = the hover goes on to its end
+  const HOVERFLIP = ENV.GDLM_HOVERFLIP !== "0";
+  const UFODEEP = ENV.GDLM_UFODEEP === "0" ? Infinity : C.SNAP + 2;
+  const UDBALLTIP = ENV.GDLM_UDBALLTIP !== "0";
+  const BALLTIP = ENV.GDLM_BALLTIP !== "0";   // a ball falling past the top of a rising slope is held a tick and thrown off (floor slopes, below)
+  // a block that comes up fast (over 1.25 a tick) against a player and then slows or stops throws the player on at the block's own speed, 20 at
+  // most (GD's postCollision). Touching it is enough, standing on it is not needed: Nine Circles XII (13703326) in GD 2026-12-25, ticks 1194
+  // and 1198: an upside-down cube beside a block that drops 3.75 a tick, then less, has vy -15 the tick after. GDLM_BLOCKTHROW=0 = no throw
+  const BLOCKTHROW = ENV.GDLM_BLOCKTHROW !== "0";
+  // SHIPCEIL: a ship sliding down under a ceiling slope with the button up carries vy -2 (then gravity's share a tick) and stays on
+  //   the line, whatever its own speed, until the low end (ticks 22249-22263); held it is 0 (Hexagon Force).
+  // UDRIDE: an upside-down ball or ship rides a ceiling slope 15 / cos(angle) under the line (ticks 22243-22248), not on its corner.
+  // BALLHEAD: a ball's head stops at half its own height under a block (ticks 14474, 15738: 15; Clutterfunk's 9 is the mini ball).
+  const SLOPETOUCH = ENV.GDLM_SLOPETOUCH !== "0", CUBETIP = ENV.GDLM_CUBETIP !== "0", FALLSLOPE = ENV.GDLM_FALLSLOPE !== "0";
+  // SHIPKEEP: held under a falling ceiling slope it keeps the fall it came with, losing the button's share a tick; one that falls faster than the
+  //   low end's level drops away from it is thrown off that very tick, not held there first (75191065 in GD, 2026-12-25, ticks 8210-8213:
+  //   -2.964, -2.856, then 0.619 down and vy -4.734; the sim held it at the corner with 0). GDLM_SHIPKEEP=0 = vy 0, held a tick
+  const SHIPKEEP = ENV.GDLM_SHIPKEEP !== "0";
+  // FIRSTHOLD: a cube held from the very first tick does not jump on it, only on the next (75214901 in GD, 2026-12-25: a ship portal takes the
+  // cube on its first tick; the game's ship starts at vy 0, the sim's had half a jump, 5.482, and flew 43 units over the game's line).
+  // MEASURED once; that a cube that stays one jumps a tick later is read off it. GDLM_FIRSTHOLD=0 = jumps at once
+  const FIRSTHOLD = ENV.GDLM_FIRSTHOLD !== "0";
+  const droppedOff = (s, m) => SHIPKEEP && m === "ship" && s.grav === 1 && !s.mini && s.cslXe > 0 && s.x + 15 * Math.tan(Math.atan(s.cslRise || 1) / 2) > s.cslXe;
+  const SHIPTIP = ENV.GDLM_SHIPTIP !== "0", SHIPCEIL = ENV.GDLM_SHIPCEIL !== "0", UDRIDE = ENV.GDLM_UDRIDE !== "0", TIP_DEEP = 1;
+  // does a flat block carry on level with a slope's end? (then the tip is a floor / a ceiling, no tip)
+  const carriesOn = (objs, x, y, dir, top) => objs.some(o => (o.kind === "solid" || o.kind === "slope") && Math.abs((dir > 0 ? o.x0 : o.x1) - x) < 0.5 &&
+    (o.kind === "solid" ? Math.abs((top ? o.y1 : o.y0) - y) < 0.5 : top ? !o.ceil && o.up * dir > 0 && Math.abs(o.y0 - y) < 0.5 : o.ceil && o.down * dir > 0 && Math.abs(o.y1 - y) < 0.5));
+  const slopeLaunch = (rise, sp) => (3.999 + (Math.min(rise, 2) - 0.5) * (7.405 - 3.999) / 0.5) * sp.x / (0.9 * 5.77000189);
+  // the ship's launch down off a ceiling slope's low end, as a share of the floor launch (3.729 measured, 2:1 at 2x)
+  // a mini cube's launch off a slope's top: 3.086 off a 45-degree slope at 1x, 0.417 of the normal 7.405 (MEASURED 2026-11-26,
+  // the auto beat lab's probe log, tick 2492; 2:1 slopes and other speeds UNMEASURED). GDLM_MINI_LAUNCH=old = the full launch
+  const MINI_LAUNCH = 3.086 / 7.405, MINI_LAUNCH_OLD = ENV.GDLM_MINI_LAUNCH === "old";
+// a ship thrown off a ceiling slope's low end past its fall cap keeps that speed and is pulled back slowly (step, "over"): GLUNGUS in GD
+  // (run 3, 2026-12-16, ticks 6376-6440: off a steep 2:1 line at 3x after 16 ticks at -7.891 = launchOff, then on past -6.4).
+  // GDLM_SHIPOVER=old = cut to the cap at once
+  const SHIPOVERUP = ENV.GDLM_SHIPOVERUP !== "0", CARRYJUMP = ENV.GDLM_CARRYJUMP === "1";
+  const UDREACH = ENV.GDLM_UDREACH !== "0";
+  const BALLSPIN = ENV.GDLM_BALLSPIN !== "0", MINISPIN = +(ENV.GDLM_MINISPIN || 1.25);
+  const SHIPOVER = ENV.GDLM_SHIPOVER !== "old";
+  const CEIL_LAUNCH = 3.729 / slopeLaunch(0.5, SPEEDS[2]);
+  // THE LAUNCH OFF A SLOPE (MEASURED 2026-12-21, GDLM 120 v10 probe run 1797890292494 + the older samples): 0.9 x the slope's own
+  // y speed x min(1.12 / angle, 1.54) (7.405 at 45 degrees, 3.999 at 2:1, exact), times the time ridden: ten times the seconds on
+  // the slope, 0.4 at least and 1 at most (a full launch takes 24 ticks). That explains every "share" measured one by one above
+  // and below: a cube landing on a slope 16 ticks before its top leaves at 4.937 = 16 / 24, a mini cube after 10 ticks at 3.086,
+  // the upside-down cube (8 ticks) and spider (4) at 2.962 = the 0.4 floor. Ship, UFO and ball take 0.75 of it: ship 3.729 off a
+  // ceiling slope at 2x, mini UFO 5.554 after a full ride, ball 5.755 at 2x after 20 ticks. PHYSICS.md "The launch off a slope".
+  // GDLM_SLOPETIME=0 = the old fixed shares
+  const SLOPETIME = ENV.GDLM_SLOPETIME !== "0";
+  const launchOff = (rise, sp, ticks, m) => q3(0.9 * (sp.x * rise / 0.9) * Math.min(1.12 / Math.atan(rise), 1.54) *
+    Math.max(0.4, Math.min(1, ticks / 24)) * (FLY[m] || m === "ball" ? 0.75 : 1));
+  // the spider and the robot ride and leave a floor slope as the cube does (GDLM 120 v10, tick 37509: a spider falling past a
+  // slope's top is not caught by it, its foot point still over the line, and lands on the block after; the corner rule caught
+  // it and threw it 28 units up; the robot by GD's code being one for all modes, UNMEASURED). GDLM_SPIDERFOOT=0 = the corner rule
+  const BALLKEEP = ENV.GDLM_BALLKEEP === "1", ROBOTSLOPE = ENV.GDLM_ROBOTSLOPE !== "0";   // see the ball's tap and the robot's jump in stepOne
+  const BALLHOLD = ENV.GDLM_BALLHOLD !== "0";         // see the ball's tap in stepOne
+  // a swing flips on the press's own tick: GDLM 121 in GD (route run, 2026-12-22), 20 flips, the game's vy at each was one tick
+  // of gravity ahead of the sim's (press 8829: -2.127 at 8832, the sim -2.282). GDLM_SWINGLATE=1 = the old rule (gdsolver: a
+  // tick later)
+  const SWINGNOW = ENV.GDLM_SWINGLATE !== "1";
+  const SPIDERFROM = ENV.GDLM_SPIDERFROM !== "old";   // see landY0 in stepOne
+  const SPIDERFOOT = ENV.GDLM_SPIDERFOOT !== "0", LEG_FOOT = (m) => SPIDERFOOT && (m === "spider" || m === "robot");
+  // the upside-down swing rides a ceiling slope like the ship, 15 / cos(angle) under the line with vy 0 (Dash in GD 2026-12-24, ticks
+  // 5165-5188, 21.2 under a 45-degree line; the corner rule had it 30 under). GDLM_SWINGRIDE=0 = the corner rule
+  // a ship on a RISING floor slope is carried up its line while its own speed stays its own: let go it is 0, held it is 2 from the first touch
+  // and grows by 0.086 a tick (the mirror of SHIPCEIL's -2). Given the slope's speed, a held ship lifted off every few ticks and lost its ride
+  // time, so its launch too. Magic #2 (29416734) in GD, 2026-12-25, ticks 8386-8434 (launch 6.906 = 0.75 of the full one after 47 ticks), and
+  // Magic #4 (39853981) from 3609. A ship sliding DOWN a floor slope is left as it was. GDLM_SHIPRIDE=0 = the slope's speed
+  const SHIPRIDE = ENV.GDLM_SHIPRIDE !== "0";
+  // the UFO going up a floor slope the same: 2 with the button down, 0 without (75191065 in GD, 2026-12-25, ticks 3951-3964),
+  // and the block under the next, steeper slope does not lift it off the first (4031).
+  // Upside down unmeasured. GDLM_UFORIDE=0 = the slope's speed
+  const UFORIDE = ENV.GDLM_UFORIDE !== "0";
+  // four more slope facts from the ladder levels played in GD (Run 13, 2026-12-25). GDLM_TIP2=0 = without them:
+  // - a rising slope's lone tip, nothing carrying on from it, holds a falling cube like CUBETIP's peak (Force #2 68048356, tick 1713: 1.99 deep,
+  //   set on the tip's level, jump 11.580 = with the slope's quarter on the next tick)
+  // - an upside-down cube that lands under a falling ceiling slope stands on it: the button still down, it jumps the tick after with the slope's
+  //   quarter on top (Time #2 32614529, tick 3388: -11.580)
+  // - a ship held up a falling ceiling slope passes a ceiling slope that rises again from its low end (VTIP; Jawbreaker 6939821, ticks 2578-2584)
+  // - an upside-down MINI cube meets a ceiling slope 9 / cos(angle) under its line (Future demoness 9229228, ticks 1025-1046: it falls up beside
+  //   one the corner rule caught it on). Not while another mode or size was riding a slope: Dash (tick 5190) has a cube made mini there thrown
+  //   off at -6.906 and is not understood
+  const TIP2 = ENV.GDLM_TIP2 !== "0";
+  // four more from the same batch of ladder levels in GD (Run 13, 2026-12-25). GDLM_RIDE3=0 = without them:
+  // - an upside-down MINI cube that landed under a ceiling slope stays on it, 9 / cos(angle) under the line, to its end (Future demoness 9229228,
+  //   ticks 556-559: down 1.298 a tick with vy 0; the sim caught it for one tick, then dropped it). One made mini while riding is still left alone
+  // - a pad thrown off a moving block: the block's own move of that tick is not added, as for a jump (Force #2 68048356, tick 2996: +0.048)
+  // - a HELD ship whose own step takes it over the top of the slope it rides is thrown off at once, not held at the top a tick
+  //   (Jawbreaker 6939821, ticks 2527-2529: 164.772, 166.034 with vy 6.906)
+  // - a mini cube's jump off a slope at 0.5x takes the launch's quarter by the general rule (152895958, tick 4389: 9.093 = 8.496 + 0.597)
+  const RIDE3 = ENV.GDLM_RIDE3 !== "0";
+  const SWINGRIDE = ENV.GDLM_SWINGRIDE !== "0";
+  // an upright UFO let down by a falling ceiling slope follows it at the same distance, its own fall speed kept (Geometrical Dominator in
+  // GD, 2026-12-24, ticks 15049-15062). GDLM_UFOCEIL=0 = the corner rule
+  const UFOCEIL = ENV.GDLM_UFOCEIL !== "0";
+  // a thin line stood on its end (468 turned 90: 1.5 wide, 30 high) at the foot of a rising slope is not landed on, the slope takes the player:
+  // Geometrical Dominator's UFO falls past the tip of one twice (GD 2026-12-24, ticks 14916 and 15179). One in the open does catch
+  // (the same level, tick 13000: the ship's head stops under one). GDLM_THINPOST=0 = landed on
+  const THINPOST = ENV.GDLM_THINPOST !== "0";
+  const thinPost = (b, body) => THINPOST && b.o.id === 468 && b.x1 - b.x0 < 3 && body.some(c => c.kind === "slope" && !c.ceil && Math.abs(c.y0 - b.y1) < 0.5 && c.x0 <= b.x1 && c.x1 >= b.x0);
+  // SHIP_FOOT: a full-size ship lands on and rides a floor slope 15 / cos(angle) over its line, the cube's foot rule, is held at the
+  // top a tick and thrown off by the time it rode (full Hellgate's fourth GD play, 2026-12-23, ticks 29409-29428: 21.2 over a
+  // 45-degree line where the sim caught it at 30, 4 ticks early; 2.798 = 0.75 x the launch x 15/24). GDLM_SHIPFOOT=0 = the corner rule
+  const SHIPFOOT = ENV.GDLM_SHIPFOOT !== "0", SHIP_FOOT = (m, s) => SHIPFOOT && m === "ship" && !s.mini;
+  // the upside-down cube's launch off a ceiling slope's low end, as a share of the floor launch (Fingerdash in GD, probe log
+  // 1797123151881, tick 19665: vy -2.962 off a 45-degree slope at 1x; other slopes and speeds UNMEASURED)
+  const UD_LAUNCH = +(ENV.GDLM_UDLAUNCH || 2.962) / 7.405;
+  // the BALL rides a floor slope by GD's foot rule, is held at the top a tick and launched as the cube is, at 0.625 of its launch
+  // (Deadlocked in GD, probe play 2026-12-12, steps 5233-5253: the climb starts 6.2 before the slope, y 195.000 at the top,
+  // then vy 5.755 at 2x on 45 degrees; Hexagon Force's 1:2 landing, tick 4325, fits the foot rule too). GDLM_BALL_FOOT=0 = the
+  // old corner rule with no hold
+  const BALL_FOOT = ENV.GDLM_BALL_FOOT !== "0", BALL_LAUNCH = +(ENV.GDLM_BALL_LAUNCH || 0.625);
+  // a UFO rides a floor slope as the cube does (GD's foot rule with its own half, held a tick at the top, then launched):
+  // MEASURED 2026-11-26 on a mini UFO, the auto lab's v11 probe log, ticks 736-760 (45 degrees at 1x, launch 5.554 = 0.750
+  // of the cube's 7.405); a normal-size UFO's launch is UNMEASURED (the cube's is used). GDLM_UFO_SLOPE=old = the old rule
+  const FLIP_GROUND_KILL = ENV.GDLM_FLIP_SOFT === "old" ? 4 : 0;
+  const UFO_SLOPE = ENV.GDLM_UFO_SLOPE !== "old", UFO_MINI_LAUNCH = 5.554 / 7.405;
+
+  // a ceiling slope's underside at the lowest point over the player's width
+  // gd = GD's own rule (as slopeTop's foot point): the centre shifted by 15 tan(angle / 2) toward the low end, which puts the
+  // centre 15 / cos(angle) under the slope's line (MEASURED 2026-11-26 for the ship: the user's Hexagon Force probe log,
+  // steps 3010-3040, a held ship slides a 2:1 ceiling slope 16.77 under its line, vy 0)
+  function slopeBottom(b, xc, half, gd, ph) {
+    if (gd && !SLOPE_OLD) {
+      const k = (ph || 15) * Math.tan(Math.atan(b.rise) / 2);
+      if (b.down > 0) { const px = xc + k; return px < b.x0 ? null : px > b.x1 ? b.y0 : b.y1 - (px - b.x0) * b.rise; }
+      const px = xc - k; return px > b.x1 ? null : px < b.x0 ? b.y0 : b.y1 - (b.x1 - px) * b.rise;
+    }
+    const k = half === undefined ? 15 : half;
+    if (b.down > 0) { const px = Math.min(xc + k, b.x1); return px < b.x0 ? null : b.y1 - (px - b.x0) * b.rise; }
+    const px = Math.max(xc - k, b.x0); return px > b.x1 ? null : b.y1 - (b.x1 - px) * b.rise;
+  }
+
+  // SPIKE SLOPES: the pit slopes GD marks as hazards (m_slopeIsHazard, GameObject.cpp: 45 degrees 363, 366, 1717, 1723; 2:1 364,
+  // 367, 1718, 1724) kill where a plain slope would be landed on: centre within half / cos(angle) of the line at the player's own x
+  // (never past the box's end by more than half). Theory of Everything 2 in GD, 2026-12-24: an upside-down UFO rising at a falling
+  // ceiling one, 5.1 short of that line on its last tick alive, 3.1 on tick 3815 = dead, so GD's landing reach of 4 on the side
+  // gravity pulls to is in; the sim landed the UFO on it and flew on. Other modes and floor ones by the same rule, UNMEASURED.
+  // GDLM_HAZSLOPE=0 = the old plain slopes
+  // From 8660411 and 23262780 in GD, 2026-12-25 (GDLM_SPIKEBACK=0 = without): one on the player's floor side kills from behind its upright side
+  // too, once the centre is past the piece's far edge (an upside-down cube 11.4 beside it: alive 0.8 outside, dead 0.4 inside), one on the
+  // head side does not (a cube 1.3 inside, alive); the wave is caught by the same reach whatever its gravity (alive 14.2 and 13.4 from the
+  // line, dead at 10.3); and past its thin end the line runs on (that 13.4), it does not stop at the end's height
+  const HAZSLOPE = ENV.GDLM_HAZSLOPE !== "0", SPIKE_SLOPES = new Set([363, 364, 366, 367, 1717, 1718, 1723, 1724]), SLOPE_REACH = 4, SPIKEBACK = ENV.GDLM_SPIKEBACK !== "0";
+  function spikeSlope(s, b, h) {
+    if (!HAZSLOPE || !SPIKE_SLOPES.has(b.o.id)) return false;
+    const off = h * Math.hypot(1, b.rise), dir = b.ceil ? b.down : b.up;
+    if (dir > 0 ? s.x > b.x1 : s.x < b.x0) return SPIKEBACK && (s.grav === 1) !== b.ceil && s.y > b.y0 && s.y < b.y1;   // behind its upright side
+    const px = SPIKEBACK ? s.x : Math.max(b.x0, Math.min(b.x1, s.x));
+    if (b.ceil) {
+      const line = b.y1 - (b.down > 0 ? px - b.x0 : b.x1 - px) * b.rise;
+      return s.y < b.y1 && s.y > Math.max(line - off, b.y0 - h) - ((s.grav === -1 || SPIKEBACK && s.mode === "wave") && s.vy > 0 ? SLOPE_REACH : 0);
+    }
+    const line = b.y0 + (b.up > 0 ? px - b.x0 : b.x1 - px) * b.rise;
+    return s.y > b.y0 && s.y < Math.min(line + off, b.y1 + h) + ((s.grav === 1 || SPIKEBACK && s.mode === "wave") && s.vy < 0 ? SLOPE_REACH : 0);
+  }
+
+  function flip(s) { s.grav = -s.grav; s.vy *= 0.5; s.grounded = false; s.onSlope = false; }
+
+  // spider: jump to the nearest surface on the other side, then gravity points at it
+  // GD's own search (PlayerObject::spiderTestJumpInternal, 2.2081, as gdsolver read and measured it on lv22 and
+  // custom levels: dp/src/dp/step.hpp spiderTargetGd), frame 0, travelling right:
+  //  - SOLIDS in a strip from the player's centre to 14.5 ahead (mini: half + 1); a landing up to 10 behind the
+  //    player's own height is still taken; the nearest wins; a solid wholly ahead of the centre only when the player's
+  //    box at the landing height meets no other solid of the list (each shrunk 2 top and bottom)
+  //  - HAZARDS in a strip of +-4 (mini 2.4) around the centre (a saw by its radius): with no solid in the strip the
+  //    solids are asked again over [x - half, x + half + 4]; a hazard nearer than the landing is the landing, and kills
+  //  - nothing found: the band's face when a portal set one, else the ground when going down; going up into nothing
+  //    with no band: no teleport (gdsolver drops that branch: unmeasured)
+  //  - the player rests at the face +- its own half (13.5 spider, 15 cube on a spider orb/pad), gravity flipped,
+  //    vy 1.0 the way it went and NOT grounded (GD's dump: onGround 0 on the teleport tick, landing on the next)
+  // Before 2026-11-25 this was a guessed +-4.5 strip, landing at +-15, grounded, band ignored: Dash's spider at block 76
+  // took a slab edge GD's strip misses and fell into the band's roof instead (gdsolver's real-game plan, tools/tas.js 22).
+  function teleport(w, s) {
+    const up = s.grav > 0, gs = up ? 1 : -1, ph = halfOf(s), x = s.x, fromY = s.y;
+    const sHalf = s.mini ? ph + 1 : 14.5, hzS = s.mini ? 2.4 : 4;
+    const bandWall = isFinite(s.ceilY), bLo = s.floorY, bHi = s.ceilY;
+    const objs = nearDyn(w, s, near(w, x), true);   // GD's search walks every section its strip crosses, not only the player's cells
+    const strip = [], wide = []; let haz = null;
+    const s0 = x, s1 = x + sHalf, w0 = x - ph, w1 = x + ph + 4;
+    for (const b of objs) {
+      if (b.kind !== "solid" && b.kind !== "slope" && b.kind !== "hazard") continue;
+      const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, hw = (b.x1 - b.x0) / 2, hh = (b.y1 - b.y0) / 2;
+      const hx = b.kind === "hazard" && b.r > 0 ? b.r : hw, hy = b.kind === "hazard" && b.r > 0 ? b.r : hh;
+      if (up ? cy + hy < fromY + ph - 2 : cy - hy > fromY - ph + 2) continue;              // not beyond the player
+      if (bandWall && (up ? cy - hy > bHi : cy + hy < bLo)) continue;                      // past the band
+      if (b.kind === "hazard") {
+        if (cx + hx < x - hzS || cx - hx > x + hzS) continue;
+        if (!haz || (cy - haz.cy) * gs < 0) haz = { b, cy };
+        continue;
+      }
+      if (!(b.x1 < s0 || b.x0 > s1)) strip.push(b);
+      if (!(b.x1 < w0 || b.x0 > w1)) wide.push(b);
+    }
+    const faceOf = b => {
+      if (b.kind === "slope" && !!b.ceil === up) {                                         // a ramp facing the search: its line
+        const lo = b.ceil ? (b.down > 0 ? b.y1 : b.y0) : (b.up > 0 ? b.y0 : b.y1), hi = b.ceil ? (b.down > 0 ? b.y0 : b.y1) : (b.up > 0 ? b.y1 : b.y0);
+        return lo + (hi - lo) * (x - b.x0) / (b.x1 - b.x0);
+      }
+      return up ? b.y0 : b.y1;
+    };
+    const pick = L => {
+      let y = null, solid = false;
+      for (const b of L) {
+        const rest = faceOf(b) - gs * ph;
+        if ((rest - fromY) * gs < -10) continue;
+        if (y !== null && (rest - fromY) * gs >= (y - fromY) * gs) continue;
+        if (b.x0 > x && L.some(o => o !== b && !(x + ph < o.x0 || o.x1 < x - ph || rest + ph < o.y0 + 2 || o.y1 - 2 < rest - ph))) continue;
+        y = rest; solid = true;
+      }
+      if (y === null && !up && !bandWall) { const rest = ph; if (fromY - rest > 0.5) y = rest; }
+      if (y === null && bandWall) y = up ? bHi - ph : bLo + ph;
+      return { y, solid };
+    };
+    const nearer = y => haz && (y === null || (haz.cy - y) * gs < 0);
+    let r, onHaz = false;
+    if (!strip.length && haz) { if (!wide.length) onHaz = true; else { r = pick(wide); onHaz = nearer(r.y); } }
+    else { r = pick(strip); if (nearer(r.y)) { const r2 = wide.length ? pick(wide) : null; if (!r2 || nearer(r2.y)) onHaz = true; else r = r2; } }
+    if (onHaz) { s.y = haz.cy; s.dead = true; s.why = "spider teleport onto a hazard"; s.killer = haz.b.o; return; }
+    if (!r || r.y === null) return;   // nothing to land on (unmeasured: gdsolver drops the branch)
+    s.y = r.y; s.grav = -s.grav; s.vy = gs; s.grounded = false; s.onSlope = false;
+  }
+
+  // A spider orb or pad sends the way its arrow points, whichever way the player falls: up onto the ceiling, or down onto the
+  // floor when it is upside down (rot 180 or key 5). Read from three levels that cannot be played otherwise (2026-12-25): Mirage
+  // tick 7215 (an upright orb over spikes, met upside down: up to the pads), 142831332 block 166 (a turned orb met by a ball the
+  // right way up: down through the gravity portal), 151872047 block 483 (key 5, a cube: down through the spider portal).
+  // The recorded plays only hold orbs met the matching way (the same either way). A sideways one: as before, against the
+  // player's gravity. GDLM_SPIDERARROW=0 = always against it. UNCHECKED in GD.
+  // A spider's teleport, tick by tick (GD plays 2026-12-25: 151575889 ticks 3576-3579, 152755949 5664-5667, 152343286 4069): on its own tick it stands at
+  // the new surface with vy 1 towards it, not landed yet; the next tick is a plain step that lands. A pad or a gravity portal met on that next tick takes
+  // it from the step (y 0.254 on, its speed kept), not from the surface. A teleport by a held button on landing takes no gravity on its tick.
+  // GDLM_SPIDERFLY=0 = landed and at rest from the teleport's tick on
+  const SPIDERFLY = ENV.GDLM_SPIDERFLY !== "0";
+  const SPIDERARROW = ENV.GDLM_SPIDERARROW !== "0";
+  function spiderAim(w, s, b) {
+    if (SPIDERARROW && !(b.q & 1)) s.grav = (b.q === 2) !== !!b.o.flipY ? -1 : 1;
+    teleport(w, s);
+  }
+
+  // GD asks the solids after the pads, so a player a spider pad sends off lands on that very tick (13 of 13 pads onto blocks in GD, 2026-12-26: vy 0, not 1),
+  // on the first block his whole box meets on the way, also one his middle has just left (152750722, 4963: 585, not 555). A band's own floor or roof
+  // still takes a tick more (114044570, 7247), and so does a block on the move (152688999, 4023). GDLM_SPPADLAND=0 = a tick later, where the teleport put him
+  const SPPADLAND = ENV.GDLM_SPPADLAND !== "0";
+  function spiderPadLand(w, s, from) {
+    if (s.dead || s.vy === 0) return;
+    const h = halfOf(s), g = s.grav; let y = null;
+    for (const b of nearDyn(w, s, near(w, s.x), true)) {
+      if (b.kind !== "solid" || b.x1 <= s.x - h || b.x0 >= s.x + h || b.dyn && Math.abs(blockRise(w, s, b)) > 1e-4) continue;
+      const rest = g === 1 ? b.y1 + h : b.y0 - h;
+      if ((rest - s.y) * g < -0.001 || (rest - from) * g > 10) continue;
+      if (y === null || (rest - y) * g > 0) y = rest;
+    }
+    if (y !== null) { s.y = y; s.vy = 0; s.grounded = true; }
+    else if (g === 1 && s.y === h && !isFinite(s.ceilY)) { s.vy = 0; s.grounded = true; }
+  }
+
+  // the objects a step looks at: near him, moving ones where they are now
+  function stepObjs(w, s, sp) {
+    return nearDyn(w, DYNFRAME && (s.tick & 3) ? Object.assign(clone(s), { tick: s.tick + 1 - (s.tick & 3) }) : s, near(w, s.x, s.y, SECAFTER ? s.x + (s.dir || 1) * sp.x * C.DT : s.x));
+  }
+  // a spider orb's (or a spider's own) teleport happens before the tick's collisions, which are asked of the section rows he is in now: he meets a pad or a
+  // block there on the same tick (143490003, 1061: a pink pad at once; 152826956, 3201; 152750722, 4573). GDLM_TPROWS=0 = the rows he left, until the next tick
+  const TPROWS = ENV.GDLM_TPROWS !== "0";
+  // GD's own order for a spider's press on the ground: an orb it touches takes the press, no teleport (143490003, 2276; 152755949, 8464). The sim's
+  // own step already did it so; a recorded play's early teleport (spNow) now asks the same.
+  // GDLM_ORBFIRST=0 = it teleports all the same
+  const ORBFIRST = ENV.GDLM_ORBFIRST !== "0";
+  function orbHere(s, objs) {
+    return ORBFIRST && objs.some(b => b.kind === "orb" && !spent(s, b) && orbTouch(s.x, s.y, s.rot, s, b));
+  }
+
+  // ...but a robot's held button is spent by it, as by every orb: he does not jump where he lands (63521554 in GD, 2026-12-26, tick 13651; two
+  // robots after a yellow and a blue orb the same, where 290 cubes jump). GDLM_TOGGLEROBOT=0 = he jumps
+  const TOGGLEROBOT = ENV.GDLM_TOGGLEROBOT !== "0";
+  function useOrb(w, s, b) { s.lb = 0;
+    // a toggle orb (1594): no motion; its trigger (readTriggers "ring") fires on the next tick's trigger walk. The press is not
+    // spent on it: GD 2.2 clears m_stateRingJump after a custom ring (PlayerObject, m_enable22Changes), so a cube on the
+    // ground still jumps on the same press (UNCHECKED in GD)
+    if (b.d.act === "toggle") { s.used.push(b.i); s.ring = false; s.act = b.d.name;
+      const t = w.trig && w.trig.ringOf && w.trig.ringOf.get(b.i); if (t && !(s.fired && s.fired[t.k] !== undefined)) s.pend = (s.pend || []).concat([[s.tick, t.k]]);
+      return; }
+    // a teleport orb (3027): the player goes to group 51's object, speed kept, no jump (objects.js; UNCHECKED in GD)
+    if (b.d.act === "tport") { s.used.push(b.i); s.ring = false; s.act = b.d.name;
+      if (ENV.GDLM_TPORB === "0") return;
+      const P = b.o.props || {}, g = +P["51"] || 0, B = w.base || w;
+      if (!g) return;
+      if (!B.tpTargets) { B.tpTargets = new Map(); for (const o of B.objects) for (const q of groupsOf(o)) if (!B.tpTargets.has(q) && o.id !== 2902) B.tpTargets.set(q, o); }
+      const tg = B.tpTargets.get(g);
+      if (!tg || tg === b.o) return;
+      const [ox, oy] = objNow(w, s, tg), [tu, tv] = s.hd ? toF(s.hd, ox, oy) : [ox, oy];
+      const px0 = s.x, py0 = s.y; s.x = tu; s.y = tv; tpIgnore(s, b.o, px0, py0); s.grounded = false; s.onSlope = false; s.tpd = (s.tpd || 0) + 1; teleportOptions(s, b.o, false, tg);
+      return; }
+    const d = b.d, sp = SPEEDS[s.sp], ship = s.mode === "ship";
+    // ball and spider take a ring's launch x 0.7 (the pink one from 0.77, not 0.72): gdsolver,
+    // GD stores 3.1304 for a ball's blue ring and 6.0263 for its pink one
+    const rolls = s.mode === "ball" || s.mode === "spider", post = rolls ? 0.7 : s.mode === "swing" && SWINGORB ? 0.6 : 1;
+    // the swing takes every ring x 0.6, as its pads: 152685340 in GD (2026-12-25, ticks 10100 and 11200), a green orb at 3x threw it at 6.738 =
+    // 0.6 x 11.23, and the orb lab's yellow / pink / red heights (2026-11-29: 73 / 45 / 126). Its blue orb is by the same rule, unmeasured.
+    // GDLM_SWINGORB=0 = the cube's full throw, and no throw past 8
+    const mul = ship && d.shipMul !== undefined ? d.shipMul : s.mode === "ufo" && d.ufoMul !== undefined ? d.ufoMul
+              : rolls && d.ballMul !== undefined && !(s.mode === "spider" && ENV.GDLM_SPIDERORB !== "old") ? d.ballMul : d.mul;
+    // ...the SPIDER takes the pink orb at the cube's 0.72 (Fingerdash in GD, probe play 2026-12-12, step 10240: vy 5.635 =
+    // 0.7 x 0.72 x 11.18; the ball's 0.77 gave 6.026). GDLM_SPIDERORB=old = the ball's
+    // ...but the red orb and the black orb do set it (ringJump: RedJumpRing -> m_isAccelerating, and the drop; 2.2081 decompile
+    // PlayerObject.cpp), as the red pad does. GDLM_RINGACC=0 = no orb sets it.
+    if (AIRSPIN && s.mode === "cube") { orbSpin = s; orbSpin0 = s.spin; s.spin = d.act === "blue" ? s.grav * spinOf(s) : ORBSPIN && d.act !== "dash" && d.act !== "spider" ? (d.act === "green" ? -s.grav : s.grav) * spinOf(s) : undefined; }
+    else if (SPINKEEP && s.mode === "ball" && d.act !== "dash") { ballBy = s; ballPad = false; }
+    s.used.push(b.i); s.ring = false; s.grounded = false; s.onSlope = false; s.boost = !CAP_BOOST || (RING_ACC && (b.o.id === 1333 || d.act === "black"));
+    // an orb gives no exemption from the fliers' speed cap: GD's ringJump sets +0xa24, not the cap's +0x95a (gdsolver
+    // ringJumpWrites / updateJump clampTail). MEASURED 2026-12-03, Sakupen Circles probe run, step 1893-1894: an upside-down
+    // ship's yellow orb -11.42, then -8.000 the next tick; the sim kept -11.5. GDLM_CAPBOOST=old = orbs exempt it.
+    s.act = d.name;
+    // the hold is spent (GD clears m_jumpBuffered): a ring taken as a ball / swing / spider (jump, pink, red, blue, green,
+    // and the black drop as ball / swing), and a spider orb in any mode (gdsolver ringJumpWrites, read from ringJump 0x4f6f50)
+    if (HOLD_DEAD && (d.act === "spider" || ((s.mode === "ball" || s.mode === "swing" || s.mode === "spider") && d.act !== "dash" && (d.act !== "black" || s.mode !== "spider")))) s.hDead = true;
+    const mf = MF(s);
+    // GD's ring table by mode (ringJump, 2.2081 decompile; Fingerdash in GD, probe play 2026-12-12, step 12716: a robot's red
+    // orb gave vy 14.310 = 1.28 x 11.18, the sim 15.428): yellow x 0.9 as a robot; red 1.28 robot, 1.34 ball, 1.0 spider,
+    // 1.02 UFO (mini 1.36), mini ship 1.4. The spider's 1.0 was wrong: Golden Haze in GD (2026-12-25, tick 3729) left a red orb at 10.487 =
+    // 0.7 x 1.34 x 11.18, as the ball does (no main level has a spider on a red orb). GDLM_SPIDERRED=1 = the old 1.0. A ring also ends the robot's hover (GD sets m_touchedPad). GDLM_RINGTABLE=old = off
+    let jmul = mul;
+    if (ENV.GDLM_RINGTABLE !== "old" && d.act === "jump") {
+      const M = s.mode;
+      if (b.o.id === 36 && M === "robot") jmul = 0.9;
+      else if (b.o.id === 1333) jmul = M === "robot" ? 1.28 : M === "ball" ? 1.34 : M === "spider" ? SPIDER_RED : M === "ufo" ? (s.mini ? 1.36 : 1.02) : M === "ship" ? (s.mini ? 1.4 : 1) : mul;
+      if (M === "robot") s.robotLet = true;
+    }
+    if (d.act === "jump") s.vy = s.grav * q3(sp.yStart * jmul) * post * mf;
+    else if (d.act === "blue") { s.vy = s.grav * sp.yStart * mul * mf; flip(s); s.lflip = true; s.vy *= post; }
+    else if (d.act === "green") { flip(s); s.lflip = true; s.vy = s.grav * sp.yStart * (ship ? mul : 1) * post * mf; }
+    else if (d.act === "black") { dropUp = s.mode === "spider" && s.vy * s.grav > 2 * C.SHIP_G && SPIDER_DROP > C.MAX_FALL ? s : null; s.vy = -(ship ? 14 : s.mode === "ufo" ? UFO_DROP : s.mode === "spider" ? SPIDER_DROP : C.MAX_FALL) * s.grav; }
+    else if (d.act === "dash") { if (d.flip) { flip(s); s.lflip = true; } s.dashing = true; s.dashAngle = (b.o.rot || 0) * Math.PI / 180; s.dashDeg = (b.o.rot || 0) + (b.o.flipX ? 180 : 0); s.vy = 0; }
+    else if (d.act === "spider") spiderAim(w, s, b);
+  }
+  const padRoll = s => (s.mode === "ball" || s.mode === "spider" || s.mode === "swing" ? 0.6 : 1);
+  const PAD_SIDE = ENV.GDLM_PADSIDE !== "0";   // a blue pad on its side faces by its rotation's half (usePad)
+  function usePad(w, s, b) {
+    const d = b.d;
+    if (d.act === "blue") {
+      // which way it faces: upright, turned half a turn, or flipped (key 5) to hang from a ceiling
+      const fy = !!b.o.flipY;
+      let facingUp = (b.q === 0 && !fy) || (b.q === 2 && fy), facingDown = (b.q === 2 && !fy) || (b.q === 0 && fy);
+      // a blue pad turned on its side (q 1 / 3) faces up or down by which half its rotation falls in: down for 90 < rot < 270
+      // (Water #4 in GD, ladder starts lab 2026-12-13: a blue pad turned 266 at the start teleport's exit flips the
+      // upside-down cube back to normal with vy -6.4; the sim took it as facing neither way and kept the cube upside down).
+      // gravBumpPlayer is not in the decompile; the half-turn rule is fitted on that one pad. GDLM_PADSIDE=0 = no effect.
+      if ((b.q & 1) && PAD_SIDE) { const r = (((b.o.rot || 0) % 360) + 360) % 360, dn = (r > 90 && r < 270) !== fy; facingUp = !dn; facingDown = dn; }
+      if (!((facingUp && s.grav === 1) || (facingDown && s.grav === -1))) return;
+      if (AIRSPIN && s.mode === "cube") s.spin = s.grav * spinOf(s);
+      s.used.push(b.i); s.act = d.name; s.vy = s.grav * C.PAD * d.bump * MF(s); flip(s); s.lflip = true; s.vy *= padRoll(s); return;
+    }
+    if (AIRSPIN && s.mode === "cube") s.spin = undefined;
+    else if (SPINKEEP && s.mode === "ball") { ballBy = s; ballPad = true; }
+    s.used.push(b.i); s.act = d.name; s.grounded = false; s.onSlope = false; s.ring = false; s.boost = true;
+    // GD's pad table (GJBaseGameLayer::bumpPlayer, via gdsolver): pink ship 0.35, UFO 0.4, ball/spider
+    // 0.7, else 0.65; red ship 0.63 (mini 0.95), UFO 0.6 (mini 0.98), else 1.25; yellow 1. Then x16,
+    // x0.8 mini, x0.6 for ball, spider and swing (measured: a ball's yellow pad 9.6, pink 6.72).
+    const m = s.mode, rolls = m === "ball" || m === "spider";
+    const bump = d.id === 140 ? (m === "ship" ? 0.35 : m === "ufo" ? 0.4 : rolls ? 0.7 : 0.65)
+               : d.id === 1332 ? (m === "ship" ? (s.mini ? 0.95 : 0.63) : m === "ufo" ? (s.mini ? 0.98 : 0.6) : 1.25)
+               : m === "ship" && d.shipBump !== undefined ? d.shipBump : d.bump;
+    if (d.act === "jump") s.vy = s.grav * C.PAD * bump * MF(s) * padRoll(s);
+    else if (d.act === "spider") { spiderAim(w, s, b); if (SPPADHOLD) s.hDead = true; }
+    // a UFO's YELLOW pad leaves no boost (the UFO's cap applies the next tick), its red pad keeps it: the auto lab's probe
+    // logs, v10 a yellow pad 16 -> 8.000 (mini 12.8 -> 9.412) the next tick; v10 a flipped red pad -9.6 and v11 a mini red
+    // pad 12.544 keep their speed. Pink and other modes UNMEASURED. GDLM_UFO_PADCAP=old = every pad keeps the boost.
+    if (m === "ufo" && d.id === 35 && ENV.GDLM_UFO_PADCAP !== "old") s.boost = false;
+    // every pad but the red one leaves no exemption from the fliers' speed cap (GD: PlayerObject::bumpPlayer clears +0x95a,
+    // sets it again only for the red pad, type 0x22; gdsolver collide.hpp), so a ship / UFO / swing is capped the next tick
+    // (2026-12-03 with the orbs below; GDLM_CAPBOOST=old = every pad keeps it)
+    if (CAP_BOOST && d.act === "jump" && d.id !== 1332) s.boost = false;
+  }
+
+  // Mode portals. A flying mode's portal (and ball, spider) sets a band: floor = the 30 grid at
+  // or below portal y - H/2 (at least the ground), ceiling = floor + H; H = 300 ship/UFO/wave/swing,
+  // 240 ball, 270 spider. Cube and robot portals leave it alone (gdsolver, read from GD's
+  // getGroundHeightForMode and checked on 18 portals). A portal of the mode you are in does nothing -- band included: gdsolver injected a wave player at y 600 after lv20's second wave portal (x 4445) in GD and got it back at the FIRST portal's ceiling, 380 at three x (constants.hpp kWaveClamp). A view that seems to move there (GDLM 68, 56.3 s) is the camera, not the band.
+  // Entering or leaving a flying mode halves vertical speed.
+  const FLY = { ship: 1, ufo: 1, wave: 1, swing: 1 };
+  const BAND = { ship: 300, ufo: 300, wave: 300, swing: 300, ball: 240, spider: 270 };
+  function enterMode(s, b) {
+    const to = b.d.mode;
+    // A PORTAL OF THE MODE YOU ARE IN MOVES THE BAND (Evgeni 2026-11-27: "swing/ship/ufo portals in the middle of the
+    // gameplay recenter the screen. people put invisible ones to move further in the screens", "maybe some others"): the
+    // floor and ceiling are set again around this portal, nothing else changes. UNMEASURED in the probe logs;
+    // GDLM_SAME_PORTAL=old = the old rule (ignored)
+    // A FREE MODE portal of your own mode gives no band either (Night Slalom's second GD run, 2026-12-22: gates with copies one
+    // above the other, the wave touched two of them and flew on past y 480 where the sim held it at a roof, 470; GDLM_FREESAME=0 = old)
+    const free = !!BAND[to] && !!b.o.props && String(b.o.props[111]) === "1" && ENV.GDLM_FREEMODE !== "old";
+    if (to === s.mode) {
+      if (BAND[to] && ENV.GDLM_SAME_PORTAL !== "old" && s.portalY !== b.o.y) {
+        if (free && ENV.GDLM_FREESAME !== "0") { s.floorY = 0; s.ceilY = Infinity; s.freeMode = true; }
+        else { s.floorY = Math.max(0, Math.floor((b.o.y - BAND[to] / 2) / 30) * 30); s.ceilY = s.floorY + BAND[to]; if (ENV.GDLM_FREESAME !== "0") s.freeMode = false; }
+        s.portalY = b.o.y;
+      }
+      return;
+    }
+    if (C.SIMULATED_MODES.indexOf(to) < 0) { s.dead = true; s.why = to + " mode is not simulated yet"; s.killer = b.o; return; }
+    if (!!FLY[s.mode] !== !!FLY[to]) s.vy *= 0.5;
+    // from one flying mode to another GD halves twice (leaving the one, entering the other): ship -> UFO keeps a quarter
+    // (MEASURED 2026-11-26, the user's ToE2 probe log, step 3452: 2.195 -> 0.549); the others UNMEASURED. GDLM_FLY2FLY=old = no change
+    else if (FLY[s.mode] && FLY[to] && ENV.GDLM_FLY2FLY !== "old") s.vy *= 0.25;
+    s.mode = to; s.grounded = false; s.onSlope = false; s.act = b.d.name; s.og = false; s.swingPend = false;
+    if (BAND[to] && !BAND[s.mode0 || "cube"]) s.bandT = s.tick;
+    s.modeIn = true; s.portalY = b.o.y;   // for dual (lib/dual.js)
+    if (BAND[to]) { s.floorY = Math.max(0, Math.floor((b.o.y - BAND[to] / 2) / 30) * 30); s.ceilY = s.floorY + BAND[to]; }
+    // FREE MODE (GD 2.2 portal option, key 111 = 1; Dash is the only main level with it: 7 mode portals, with 113 padding / 114
+    // easing for the free camera): no floor / ceiling band, the player flies anywhere (the level's ground and the "no flying off
+    // into the sky" rule still hold). 2026-11-29: without it Dash's swing (portal at y 123, band 0-300) could never reach the
+    // 0.5x / mini / gravity / cube stack at y 345 (block 224.5) and every solve stopped at 232. UNMEASURED in the game;
+    // GDLM_FREEMODE=old = the band as before.
+    if (free) { s.floorY = 0; s.ceilY = Infinity; s.freeMode = true; }
+    else s.freeMode = false;
+  }
+  // the player's box half-size for contact (orbs, pads, portals, hazards); the wave's rect is
+  // 10x10 and it dies on a solid only with a 3x3 box (gdsolver); the spider's is 27
+  // Mini (gdsolver, lv11): half 9 (spider 8.1, wave 3), launches x 0.8, gravity unchanged on foot;
+  // ship/UFO gravity and limits / 0.85, mini UFO flaps to 6.8, mini swing gravity x 1.5.
+  const halfOf = s => (s.mode === "wave" ? (s.mini ? 3 : C.WAVE_HALF) : s.mode === "spider" ? (s.mini ? 8.1 : C.SPIDER_HALF) : s.mini ? 9 : 15);
+  const MF = s => (s.mini ? 0.8 : 1);
+  // flying modes' speed limits (8 up, 6.4 down), skipped while an orb/pad boost is still above 8
+  const FALLHELD = ENV.GDLM_FALLHELD !== "0";
+  function clampFly(s, held) {
+    const up = s.vy * s.grav, hi = s.mini ? 9.412 : C.SHIP_UP, lo = s.mini ? -7.529 : C.SHIP_DOWN;
+    // GD (PlayerObject::updateJump, 2.2081 decompile) clears m_isAccelerating only while the speed is INSIDE the caps (down < vy
+    // < up, in the player's own sense): a flier still falling faster than the cap keeps it and is not clamped. MEASURED
+    // 2026-12-03 (Amethyst's probe run, step 212): a spider that took a red pad entered a UFO upside down at 6.64 and kept
+    // gaining (7.42 ten ticks on); the sim clamped it to 6.4. GDLM_ACCELWIN=old = the old rule (cleared at up <= hi).
+    // A HELD ship is not caught at the down cap either: one that comes in falling faster climbs back at its held pull (a cube at -13.8 into a ship portal
+    // in GD, 2026-12-25: -7.007, -6.899, -6.791; the same in 152430888 and 75191065). GDLM_FALLHELD=0 = caught at once
+    if (s.boost && up <= hi && (ACCEL_OLD || up > lo)) s.boost = false;
+    if (!s.boost) { if (up > hi) s.vy = hi * s.grav; if (up < lo && !(held && FALLHELD)) s.vy = lo * s.grav; }
+  }
+  // a teleport's options, from gdsolver's reading of GD's disassembly (dp/src/dp/modifiers.hpp, constants.hpp --tppush;
+  // GJBaseGameLayer::teleportPlayer): key 354 (m_gravityMode) sets the gravity after the move, 1 normal / 2 flipped /
+  // 3 toggle; key 345 (static force) then SETS the velocity to key 346 along the exit's direction, (portal-like exit ? 180 :
+  // 90) - the exit's rotation (key 443: adds instead of setting). (352 is ignore X, 353 ignore Y; 347 redirected force is not
+  // modelled.) gdsolver: "only lv22's gravity-switching 747 gets its exit vy (the fixed +18)": Dash's 747 at block 434.5 turns
+  // the upside-down cube to normal gravity and sends it up at 18, to the yellow orb and the 45 degree dash orb over the wall at
+  // 453. UNCHECKED in our own probe runs. GDLM_TP_OPTS=off = the old way (no gravity, no force); GDLM_TP_GRAV_KEEP=1 = the
+  // gravity change without the halving of a flip
+  // teleport keys 352 ignore X / 353 ignore Y: the player keeps that coordinate (TeleportPortalObject's save string and
+  // GJBaseGameLayer::teleportPlayer, 2.2081 decompile; GLUNGUS's 3022 at x 7365 has 352: GD probe 2026-12-16 kept x 7365.17,
+  // the sim had jumped back to the target's 7335). 351 save offset not modelled. GDLM_TPIGNORE=0 = off
+  function tpIgnore(s, o, px, py) {
+    if (ENV.GDLM_TPIGNORE === "0" || !o || !o.props) return;
+    if (o.props["352"] === "1") s.x = px; if (o.props["353"] === "1") s.y = py;
+  }
+  // The exit's flip counts too (GJBaseGameLayer::teleportPlayer): (exit flipped in x ? 180 : 0) + (a portal ? 180 : 90) - the
+  // EXIT's rotation. A 747's exit half (749) has the 747's rotation and the opposite flip (PlayLayer::addObject), so a plain
+  // one points right and one turned -90 up; a 2902 / 3022 / 3027 takes its target object's. Crystal drops (152750722): the
+  // ball was thrown into the spikes under the platform it belongs on. GDLM_TPEXIT=0 = the flip left out, the entrance's rotation
+  const TPEXIT = ENV.GDLM_TPEXIT !== "0", TP_PORTALS = new Set([38, 747, 749, 2064, 2902]);
+  function teleportOptions(s, o, portalExit, exit) {
+    if (ENV.GDLM_TP_OPTS === "off" || !o.props) return;
+    const P = o.props, g = +P["354"] || 0;
+    if (g) { const to = g === 1 ? 1 : g === 2 ? -1 : -s.grav;
+      if (to !== s.grav) { if (ENV.GDLM_TP_GRAV_KEEP === "1") { s.grav = to; s.grounded = false; } else flip(s); s.lflip = true; } }
+    if (P["345"] === "1" && P["347"] !== "1") {
+      const f = +P["346"] || 0, e = TPEXIT && exit || o, fl = TPEXIT && (exit ? exit.flipX : portalExit && !o.flipX);
+      const ang = ((portalExit || TPEXIT && exit && TP_PORTALS.has(exit.id) ? 180 : 90) + (fl ? 180 : 0) - (e.rot || 0)) * Math.PI / 180;
+      let v = f * Math.sin(ang);
+      if (TPEXIT && exit && s.hd) v = f * (toF(s.hd, Math.cos(ang), Math.sin(ang))[1] - toF(s.hd, 0, 0)[1]);
+      s.vy = P["443"] === "1" ? s.vy + v : v; s.grounded = false;
+    }
+  }
+  // the dash line's slope (dy per unit of x) for a ring turned rot degrees (flipX already added): GD's startDashing
+  function dashSlope(rot) {
+    const norm = v => v > 180 ? v - 360 : v < -180 ? v + 360 : v;
+    let a = norm(((-rot) % 360 + 360) % 360);
+    if (Math.abs(a) > 90) a = norm((a > 0 ? 180 : -180) - a);
+    a = Math.max(-70, Math.min(70, a));
+    const r = a * Math.PI / 180; return Math.sin(r) / Math.abs(Math.cos(r));
+  }
+  // GDLM_HSLOPE=1 (EXPERIMENT, Evgeni's Dash clear 2026-11-30: the spider after the swing at block 379 dies on a hidden slope
+  // (1746 turned -90) inside two H blocks 1859): an armed H block makes a slope's kill box safe too, as it does a block's
+  const HSLOPE = ENV.GDLM_HSLOPE === "1";
+  const CAP_SPREAD = ENV.GDLM_CAPSPREAD !== "0";   // a capped flying front keeps a state per height (solveSweep)
+  const ORB_WINS = ENV.GDLM_ORBWINS !== "0";   // an orb taken this tick blocks the upside-down coyote jump (stepOne)
+  const CAP_BOOST = ENV.GDLM_CAPBOOST !== "old";   // orbs and non-red pads leave the fliers capped (useOrb / usePad)
+  // a portal, pad or orb with "multi activate" (key 99) works again each time the player comes back to it: Imagine a place (143563955)
+  // starts with a fall caught by one 747 locked to the player's x, twice; with the second lift the fall ends to the unit on the level's
+  // first platform, without it the player drops past the whole level. The orb is ready for each new press. UNMEASURED in GD.
+  // GDLM_MULTIACT=0 = once only
+  const MULTIACT = ENV.GDLM_MULTIACT !== "0", multiOf = b => MULTIACT && !!b.o.props && b.o.props["99"] === "1";
+  const spent = (s, b) => { if (!s.used.includes(b.i)) return false; if (!multiOf(b) || (b.kind !== "orb" && touchingP(s, b))) return true; s.used = s.used.filter(i => i !== b.i); return false; };
+  const TP_FIRST = ENV.GDLM_TPFIRST !== "0";   // teleport portals act before the solids (teleportsOf)
+  const ACCEL_OLD = ENV.GDLM_ACCELWIN === "old";   // the fliers' cap exemption kept while falling past the cap (clampFly)
+  // a black orb throws a spider down at 1.1 x 15 = 16.5 (cube, ball and robot get 15). One that was still rising at more than twice its
+  // gravity (1.916, GD's own test for falling) is let through the fall cap for a tick: -16.5, -16.629, then -15 (37187779 in GD, 2026-12-25,
+  // tick 8564, rising 2.97). Slower than that it counts as falling and is capped at once: 16.5, then 15 (152755949, 8521, rising 0.90 with the
+  // button down; main level 21, 9481, rising 0.73; 152430888, 13560, falling). GDLM_SPIDERDROP=0 = 15 for the spider too
+  const SPIDER_DROP = ENV.GDLM_SPIDERDROP !== "0" ? 16.5 : C.MAX_FALL;
+  // ...and a UFO at 0.8 x the ship's 14 = 11.2 (150599400 in GD, 2026-12-26, tick 2893, upside down; a mini UFO is unmeasured, given the same). GDLM_UFODROP=0 = 15
+  const UFO_DROP = ENV.GDLM_UFODROP === "0" ? 15 : 11.2;
+  let dropUp = null;   // the spider a black orb caught rising fast on this tick
+  const RING_ACC = ENV.GDLM_RINGACC !== "0";   // red and black orbs set the cap exemption (useOrb)
+  const HOLD_DEAD = ENV.GDLM_HOLDDEAD !== "0";   // a press spent by a ball tap / spider teleport / ring is not a hold (stepOne)
+  const SPPADHOLD = ENV.GDLM_SPPADHOLD !== "0";
+  // the teleport portals (747, 2902) of one tick. GD's collisionCheckObjects acts on portals in its first pass and queues the
+  // solids and hazards for a second one, which meets the TELEPORTED body (gdsolver collide.hpp case 0x1c). So they run before
+  // the solids here (2026-12-03, Avernus probe run: a ship starts inside two blocks with a 747 behind it at x -28; GD
+  // teleports it out on its first step and lives, the sim killed it on the blocks first). GDLM_TPFIRST=0 = the old order.
+  function teleportsOf(w, s, b) {
+    if (b.kind === "teleport" && b.o.id === 2902) { if (touchingP(s, b)) { s.used.push(b.i);
+      // 2902 (2.2, UNCHECKED in GD: GDLM 85 lab): to the target group's object (key 51), x and y, speed kept. In a turned
+      // frame the target's WORLD point goes into the frame (2026-12-01: Dash's maze teleport set frame x = 15555, a world
+      // x of -15555, and the route then "progressed" 16000 units through empty space to block 1249). Its x may lie
+      // behind: the x walk of triggers does not go back (a trigger already passed stays fired), as GD's index walk.
+      const B = w.base || w, g = +(b.o.props && b.o.props["51"]) || 0;
+      if (!B.tpTargets) { B.tpTargets = new Map(); for (const o of B.objects) for (const q of groupsOf(o)) if (!B.tpTargets.has(q) && o.id !== 2902) B.tpTargets.set(q, o); }
+      const tg = g && B.tpTargets.get(g);
+      if (tg) { const [tu, tv] = s.hd ? toF(s.hd, tg.x, tg.y) : [tg.x, tg.y]; const px0 = s.x, py0 = s.y; s.x = tu; s.y = tv; tpIgnore(s, b.o, px0, py0); s.grounded = false; s.onSlope = false; s.act = b.d.name; s.tpd = (s.tpd || 0) + 1; teleportOptions(s, b.o, false, tg); } } }
+    else if (b.kind === "teleport") { if (touchingP(s, b)) { s.used.push(b.i);
+      // to the exit: same x, the portal's y + key 54, speed kept (UNCHECKED; rotated portals, "smooth"
+      // teleport and the 2.2 options 345+ are not modelled)
+      // a turned portal: the exit is key 54 along the portal's own turned axis; only its height is
+      // used (Deadlocked's portals at -53/-90 degrees; UNCHECKED whether GD also moves x)
+      // a portal turned a quarter (90, -90, 270) moves the full key 54 straight up/down, like an
+      // unturned one -- cos would make it a no-op (Deadlocked's ball part, 13245-14771: the full offset
+      // gets the sweep 80+ blocks on, neither "no move" nor "x moves by 54" passes; "angle mod 90" fits too)
+      // MEASURED 2026-11-26 (the user's Deadlocked attempt, probe log, steps 1745-1749): a portal turned -53 degrees moves
+      // the player to the portal's y + the FULL key 54 (169), not 169 cos 53; GDLM_TP_COS=1 = the old turned-axis guess
+      const off = +(b.o.props && b.o.props["54"]) || 0, deg = b.o.rot || 0;
+      const rr = ENV.GDLM_TP_COS !== "1" || (b.o.props && b.o.props["55"] === "1") || Math.abs(deg) % 180 === 90 ? 0 : deg * Math.PI / 180;
+      if (TPSLOPE && s.slT > 0 && s.mode === "spider") s.vy = 0; const px = s.x, yWas = s.y; s.y = b.o.y + off * Math.cos(rr) + (b.my || 0); s.grounded = false; s.onSlope = false; s.act = b.d.name; s.tpAt = s.tick; s.tpOut = TPBAND && !tpInBand(s); s.tpI = b.i; s.tpSx = px > 0 ? Math.floor(px / 100) : 0; s.tpSy = w.ySec ? yCell(yWas) : 0; teleportOptions(s, b.o, true); } }
+  }
+  // is b met after the teleport portal s.tpI in GD's collision walk of this tick (see the pad / gravity skip in stepOne)
+  const NAJFLY = ENV.GDLM_NAJFLY !== "0", CTLNOW = ENV.GDLM_CTLNOW !== "0", SWINGORB = ENV.GDLM_SWINGORB !== "0", CTLBACK = ENV.GDLM_CTLBACK !== "0";
+  const TPWAIT = ENV.GDLM_TPWAIT !== "0", TP_ORDER = ENV.GDLM_TPORDER !== "0";
+  function tpAfter(w, s, b) {
+    if (!TP_ORDER || s.tpI == null || !b.o) return false;
+    const P = (w.base || w).objects[s.tpI], sec = o => (o.x > 0 ? Math.floor(o.x / 100) : 0);
+    if (!P) return false;
+    const bs = sec(b.o), ps = sec(P);
+    if (bs < Math.max(0, s.tpSx - 1) || bs > s.tpSx + 1) return false;
+    const pc = (w.ySec && yCell(P.y)) || 0;
+    if (w.ySec && Math.abs(b.yc - s.tpSy) > 1) return false;
+    return bs > ps || (bs === ps && (b.yc > pc || b.yc === pc && b.i > s.tpI));
+  }
+  function gravityPortal(s, b) {
+    const to = b.d.grav === 0 ? -s.grav : b.d.grav;
+    if (to !== s.grav) {
+      flip(s); s.lflip = true; s.act = b.d.name;
+      if (HOVERFLIP && s.mode === "robot" && s.hover < C.ROBOT_HOVER) s.hover = Math.max(s.hover, C.ROBOT_HOVER - 1);
+    }
+  }
+
+  // One physics step. inp = {press, held}: press = the button went down this step.
+  // A level with dual portals goes through lib/dual.js, which steps each player with stepOne.
+  const DUAL_API = { flip: s => flip(s), clone, BAND, DUALVY: ENV.GDLM_DUALVY !== "0", DUAL270: ENV.GDLM_DUAL270 !== "0", BALLBOUNCE: ENV.GDLM_BALLBOUNCE !== "0", CTL2: ENV.GDLM_CTL2 !== "0", get ROOMS() { return ROOMS; } };
+  // STATIC CAMERA BAND (2026-12-01, Dash's 3x ship at block 780): a Static Camera (1914) that moves Y opens "branch A" of
+  // GD's getMin / MaxPortalY: the flying band is no longer the portal's (centre +- H/2) but the ground sprites, which ride
+  // with the camera (gdsolver dp/src/dp/bands.hpp "STATIC CAMERA", read from GD's exe and its lv22 dump: "the band travels
+  // more than 260px over lv22's ship stairs .. robot section"). Dash's 1914 at x 17775 moves the camera to y 765 over 1.3 s
+  // while the corridor climbs; with the portal's band (390-690) no input passed, a coarse search with the ceiling lifted
+  // flies through. Model: in a clamped band (a BAND mode, not Free Mode, unturned), past the last such trigger the band is
+  // centred on the camera's y, eased from the previous trigger's y over its duration (in-out on key 30, by x at the current
+  // speed); height H as the portal's. UNMEASURED: the zoom (GD reads the sprites back through it: H / zoom) and the band's
+  // own 119-tick animation are left out, and an exit (110) or a channel trigger is not read. GDLM_STATICCAM=off = the old band.
+  // THE CAMERA A STATIC CAMERA STARTS FROM (Treasure 113352688 in GD, 2026-12-26, ticks 3181-3258, the camera of every tick in the log): a cube fell
+  // out of the view into a ball portal, 4 ticks later a static camera eased the view from where the cube's camera stood (1177.8) to its target 870
+  // over 120 ticks, and the ball rode the ground sprites down with it (y 968 -> 1031, then 77 units in 70 ticks), to 0.01 unit. So the centre of the
+  // view is kept in s.camC in a level with static cameras: a cube's / robot's holds while he is within 70 over and 40 under it (upside down 40 and
+  // 70), else closes 1/40 of the rest a tick (Treasure 91446593's log: both sides, to 0.001); a band's goes to
+  // the band's middle in 120 ticks from the portal, in-out on 2, as the ground slides in. GD's own easing (key 30, 85), by ticks, one tick behind the
+  // trigger. GDLM_CAMSTART=0 = from the last static camera's target, or at once
+  const CAMSTART = ENV.GDLM_CAMSTART !== "0", VIEW_MID = 160, VIEW_LOW = 70;   // the ground's rest view: 90 under the ground
+  function camCentre(w, s, c) {
+    if (c && !c.end) {
+      let S = s.scam;
+      if (!S || S.x !== c.x || (c.follow && c.aim)) {
+        const to = c.aim ? poseOf(w, s, c.aim.o, c.aim.gs, c.aim.rots, new PoseCache(new Map()))[1] : c.cy;
+        if (!S || S.x !== c.x) S = s.scam = { x: c.x, from: s.camC == null ? (c.prev === c.cy ? to : c.prev) : s.camC, to, t: s.tick };
+        else if (S.to !== to) S = s.scam = { x: S.x, from: S.from, to, t: S.t };
+      }
+      const t = c.dur > 0 ? (s.tick - S.t + 1) / (240 * c.dur) : 1;
+      return s.camC = t >= 1 ? S.to : S.from + (S.to - S.from) * ease(c.ease, c.rate, t);
+    }
+    const up = s.grav === -1 ? 40 : 70, dn = 110 - up;
+    if (BAND[s.mode] && s.ceilY < Infinity) {
+      const to = (s.floorY + s.ceilY) / 2, S = s.scam;
+      if (s.bandT == null) { s.scam = undefined; return s.camC = s.camC == null ? to : s.camC + (to - s.camC) / 60; }
+      const B = s.scam = S && S.x === null && S.t === s.bandT ? S : { x: null, from: s.camC == null ? to : s.camC, to, t: s.bandT };
+      return s.camC = B.from + (to - B.from) * ease(1, 2, (s.tick - B.t) / 120);
+    }
+    else {
+      s.scam = undefined;
+      const cur = s.camC == null ? Math.max(VIEW_LOW, s.y - 45) : s.camC, dy = s.y - cur;
+      s.camC = Math.max(VIEW_LOW, cur + (dy > up ? dy - up : dy < -dn ? dy + dn : 0) / 40);
+    }
+    return s.camC;
+  }
+  function staticBand(w, s) {
+    const L = (w.base || w).staticCams;
+    if (!L || s.hd) return;
+    const c = lastBy(L, s.x);
+    if (CAMSTART) {
+      const cy = camCentre(w, s, c);
+      if (!c || c.end || !BAND[s.mode] || s.freeMode) return;
+      s.floorY = Math.max(0, cy - BAND[s.mode] / 2); s.ceilY = s.floorY + BAND[s.mode];
+      return;
+    }
+    if (L.moving) staticAim(w, s, c);
+    if (!c || c.end || !BAND[s.mode] || s.freeMode) return;
+    let t = c.dur > 0 ? (s.x - c.x) / (SPEEDS[s.sp].x * 60 * c.dur) : 1; t = Math.max(0, Math.min(1, t));
+    if (c.ease) { const r = c.rate || 2; t = t < 0.5 ? Math.pow(2 * t, r) / 2 : 1 - Math.pow(2 - 2 * t, r) / 2; }
+    const from = s.scam ? s.scam.from : c.prev, to = s.scam ? s.scam.to : c.cy;
+    const cy = from + (to - from) * t, H = BAND[s.mode];
+    s.floorY = Math.max(0, cy - H / 2); s.ceilY = s.floorY + H;
+  }
+  // ...and the ground sprites slide in from the edge of the view: for the first 120 ticks after the portal the floor is still under its place (and the
+  // roof over it), in-out on 2. Nothing stops the fall there: he is only pushed up with it, vy as it was, until it stands (137706235 in GD, 2026-12-26,
+  // ticks 5735-5756: a mini ship 0.611 under the floor 20 ticks before the end, 0.153 at 10, 0 at 0, then vy 0). MEASURED from halfway on, one ship band
+  // of 300 in a view 320 high; the start (one unit out of view) and the other modes follow from that. GDLM_BANDSLIDE=0 = it stands at once
+  const BANDSLIDE = ENV.GDLM_BANDSLIDE !== "0";
+  function bandGap(w, s) {
+    if (!BANDSLIDE || s.bandT == null || s.freeMode || s.hd || !BAND[s.mode]) return 0;
+    const t = (s.tick - s.bandT) / 120; if (!(t < 1)) return 0;
+    const L = (w.base || w).staticCams, c = L && lastBy(L, s.x); if (!c || c.end) return 0;
+    return (161 - BAND[s.mode] / 2) * (t < 0.5 ? 1 - 2 * t * t : 2 * (1 - t) * (1 - t));
+  }
+  // A static camera whose target a trigger moves (2026-12-25, Spectral Mansion: a move carries the target 1710 down, the sim kept
+  // the band up where the target was built and the route flew over the level). The camera takes the target's place as the
+  // player crosses the trigger and stays there (GDLM 84 in GD: a target moved later does not move the view), unless
+  // key 212 is set: then it goes with the target. s.scam = { x: the camera's, from, to }, a new object at each change;
+  // only in levels with such a target. GDLM_STATICTGT=0 = the target as built.
+  function staticAim(w, s, c) {
+    const S = s.scam;
+    if (!c || c.end) { if (S) s.scam = undefined; return; }
+    if (S && S.x === c.x && !(c.follow && c.aim)) return;
+    const to = c.aim ? poseOf(w, s, c.aim.o, c.aim.gs, c.aim.rots, new PoseCache(new Map()))[1] : c.cy;
+    if (S && S.x === c.x) { if (S.to !== to) s.scam = { x: c.x, from: S.from, to }; return; }
+    s.scam = { x: c.x, from: S ? S.to : c.prev === c.cy ? to : c.prev, to };
+  }
+  // CAMERA OFFSET BAND (the band lab, GDLM band lab run 1, 2026-12-04, knowledge/camera_gd.md "The band and the camera
+  // offset"): a camera offset (1916) moves a flying / ball band by its y value, also when set after the portal and while it
+  // eases (station 3: the floor carried a falling ship up 200 at the offset's pace; station 5: +200 set 0.8 s in moved the
+  // band); a negative one does not take the floor under the ground (stations 4, 7: floor 0). HouseAdventure's TV ship died
+  // in GD on this (+200 easing in at its portal). UNMEASURED: a negative offset on a band above the ground (shifted, or
+  // ignored?), and the zoom (station 6: zoom 0.55 made the band taller than 489, not how much). GDLM_OFFSETBAND=off = old.
+  // the last trigger of an x-ordered list at or before x (null: none yet), by halving: a level with a camera move a bar has hundreds
+  function lastBy(L, x) { let a = 0, b = L.length; while (a < b) { const m = (a + b) >> 1; if (L[m].x <= x) a = m + 1; else b = m; } return a ? L[a - 1] : null; }
+  function offAt(L, x, speed) {
+    const c = lastBy(L, x);
+    if (!c) return 0;
+    let t = c.dur > 0 ? (x - c.x) / (speed * 60 * c.dur) : 1; t = Math.max(0, Math.min(1, t));
+    if (c.ease && t > 0 && t < 1) { const r = c.rate || 2; t = t < 0.5 ? Math.pow(2 * t, r) / 2 : 1 - Math.pow(2 - 2 * t, r) / 2; }
+    return c.prev + (c.dy - c.prev) * t;
+  }
+  // CAMERA MODE (trigger 2925, "free mode" = key 111), crossed inside a band: LiniX Land (151872047) sets it in a spider part, 20 blocks
+  // on pillars hang from above the band's roof with orbs over it, and a spider kept under the roof runs into the first pillar whatever it
+  // presses. Free = no floor or roof, as a free mode portal; not free = the band of the last portal again. UNMEASURED; GDLM_CAMMODE=0 = off
+  function cameraMode(w, s) {
+    const L = (w.base || w).camModes, c = L && !s.hd ? lastBy(L, s.x) : null;
+    if (!c || !BAND[s.mode] || c.x <= s.x - SPEEDS[s.sp].x / 4 - 0.01 || !!s.freeMode === c.free) return;
+    s.freeMode = c.free; s.floorY = 0; s.ceilY = Infinity;
+    if (!c.free && s.portalY != null) { s.floorY = Math.max(0, Math.floor((s.portalY - BAND[s.mode] / 2) / 30) * 30); s.ceilY = s.floorY + BAND[s.mode]; }
+  }
+  function offsetBand(w, s) {
+    if ((w.base || w).camModes) cameraMode(w, s);
+    const L = (w.base || w).camOffs;
+    if (!L || s.hd || !BAND[s.mode] || s.freeMode) { if (L) s.obA = null; return; }
+    const Z = (w.base || w).camZooms, old = ENV.GDLM_ZOOMBAND === "bottom" || ENV.GDLM_ZOOMBAND === "top", live = ENV.GDLM_ZOOMBAND === "live";
+    const zNow = Z && (old || live) ? offAt(Z, s.x, SPEEDS[s.sp].x) || 1 : 1;   // only the old rules read it
+    // the zoom's height is taken when the band is set (the portal), not as the zoom changes later: the band lab measured only
+    // a zoom set BEFORE the portal, and RainbowRoad v10 at 18% (2026-12-12) died in GD where a zoom eased in long after the
+    // ship portal had opened the sim's roof 68 higher (the route flew over GD's roof into a cube portal there).
+    // GDLM_ZOOMBAND=live = the old rule (the zoom at each moment)
+    // ZOOM ABOUT THE BAND'S CENTRE (Hellgate 1:34 v22 probe run, 2026-12-21): a smooth-ship piece zooms to 0.9 over 0.4 s a
+    // column and a half before its portal (band 90-390 at zoom 1, the zoom 0.975 of the way in when the portal was hit). GD's
+    // ship glided on through y 90 with no press and died on the hidden saws under it; the sim's floor held it at 90. With the
+    // band taken at the zoom trigger's TARGET (0.9) and grown about its centre (floor 90 - (333 - 300) / 2 = 73) the sim's ship
+    // falls tick for tick with GD's and dies on its tick; the eased zoom (floor 86) dies 15 ticks late. One run: the floor is
+    // known only to be under ~82. Matches TowerOfSkill v15's view ("a zoom about the band's centre", knowledge/camera_gd.md).
+    // GDLM_ZOOMBAND=bottom = the old rule (the eased zoom, the floor kept).
+    let zT = zNow;
+    if (!old && Z) { const c = lastBy(Z, s.x); zT = c ? c.dy || 1 : 1; }
+    if (s.obA == null || s.floorY !== s.obA) { s.obB = s.floorY; s.obZ = old ? zNow : zT; }   // a band from a portal (or a static camera)
+    // A CAMERA OFFSET MET LATER TAKES THE BAND AGAIN at the zoom target of that moment (full Hellgate, GD play of 2026-12-23: ship portal
+    // at zoom 1, then 40 and 300 units on a zoom of 0.82 / 0.88 with an offset trigger (dy 0) at the same x: GD's ship flew through y 285, the
+    // roof at zoom 1, up to 299.3; Hellgate 1:34 v18's wave went past y 300 after a zoom 0.816 + offset). RainbowRoad v10 fits: its
+    // last offsets came with the zoom back at 1, so its roof was the plain one again. GDLM_BANDRETAKE=0 = old (only the portal takes it).
+    if (!old && Z && ENV.GDLM_BANDRETAKE !== "0") { const q = lastBy(L, s.x); if (q && q.x > s.x - SPEEDS[s.sp].x * 0.4) s.obZ = zT; }
+    const z = live ? zNow : (s.obZ || 1);
+    // (GDLM 120 v6/v7 probe runs found the same rule the same day: zoom 0.7, spider band 630 / 900 -> GD's roof 957.9 = 900 +
+    // (270 / 0.7 - 270) / 2; band lab station 6: zoom 0.55 on the ground -> floor 0, roof over 489 = 300 / 0.55 from the ground.
+    // GDLM_ZOOMBAND=top = all the growth on the roof, as "bottom")
+    const H = s.dualBand ? D.dualBandOf(DUAL_API, s.mode) : BAND[s.mode];   // a dual ball's band is its own height
+    const cz = old || live ? 0 : (H / z - H) / 2;
+    const off = offAt(L, s.x, SPEEDS[s.sp].x), f = Math.max(0, s.obB - cz + off);
+    s.floorY = f; s.ceilY = f + H / z; s.obA = f;
+  }
+  function step(w, s, inp) {
+    if (s.hd || w.base) w = frameWorld(w, s.hd || 0);
+    if (!w.hasDual) return stepOne(w, s, inp);
+    DUAL_API.BAND = BAND;
+    return D.dualStep(w, s, inp, stepOne, DUAL_API);
+  }
+  const feetOf = (s, h) => (s.grav === 1 ? s.y - h : s.y + h);
+  const secOf = (b) => Math.floor(((b.o && b.o.x != null) ? b.o.x : (b.x0 + b.x1) / 2) * 0.01);
+  // the small box that dies inside a block shrinks with a mini player: 5.4 wide, not 9 (Nullspace 146888885 in GD, 2026-12-26, ticks 13019-13025: a
+  // mini cube comes up past the corners of two planks, 4.5 and less from its middle). On slopes it stays 9 (eight plays). GDLM_MINIINNER=0 = 9 on blocks too
+  const MINIINNER = ENV.GDLM_MINIINNER !== "0";
+  const PADLIFT = ENV.GDLM_PADLIFT !== "0";
+  // ...but a SLOPE he lands on is taken before the pad: he goes up from the slope's line (104679338 in GD, 2026-12-26, tick 371: a yellow pad on the
+  // tick of the landing, .33 up). ONE sample. GDLM_PADONSLOPE=0 = from where the step left him, as on a block
+  const PADONSLOPE = ENV.GDLM_PADONSLOPE !== "0";
+  const PADFLIPLAND = ENV.GDLM_PADFLIPLAND !== "0";
+  // ...and so is one he RIDES, when GD's collision loop meets it before the pad (100-unit sections, then the level's order): he is thrown from the
+  // slope's step of that tick. Seven levels in GD (2026-12-26: 91446593, 176, -2.386; 75214901, 216, +1.047; 90809996, 2196, +3.229; 27929950, 4447;
+  // 35280911, 2197; 35937985, 13965; 28794068, 390); on a slope that goes UP the pad first changes nothing, the slope
+  // lifts him all the same (28794068, 390; 75214901); down one with the pad first gravity's step alone: 28794068, 1774. GDLM_PADORDER=0 = gravity's step in all
+  // an upside-down UFO rising onto the tip of a ceiling slope, from past its low end, is on it once it is a unit deep, as the ship (112995381 in GD, 2026-12-26,
+  // ticks 5652-5654: 0.38 and 0.92 in, still rising; the next tick on it). ONE sample. GDLM_UFOTIP=0 = at once
+  const UFOTIP = ENV.GDLM_UFOTIP !== "0";
+  // a mini cube falling onto a rising slope before its foot, its own feet well under the foot's level: set 10 over the foot, at rest, not on the line drawn
+  // on before it, and falls on from there (76421638 in GD, 2026-12-26, tick 853: feet 9.4 under). ONE sample; with
+  // his feet up to 3.2 under it he is on the line (152895958, tick 4386, 1.8; five more), the cut between, 5, is a guess. GDLM_MINIFOOT=0 = on the line
+  const MINIFOOT = ENV.GDLM_MINIFOOT !== "0";
+  function footCatch(s, b, h) {
+    if (!s.mini || s.grav !== 1 || s.onSlope || b.up < 0 || s.vy >= 0 || s.x >= b.x0 || s.y - h > b.y0 - 5) return false;
+    if (ENV.GDLM_FOOTTRACE) console.error("footcatch", s.tick, "feet under", (b.y0 - s.y + h).toFixed(3), "before", (b.x0 - s.x).toFixed(2), "y before", s.y.toFixed(3), "y0+10", b.y0 + 10);
+    s.y = b.y0 + 10; s.vy = 0; s.grounded = true; return true;
+  }
+  const PADORDER = ENV.GDLM_PADORDER !== "0";
+  function slopeFirst(w, s, b) {
+    const q = s.slopeI == null || !b.o ? null : (w.base || w).objects[s.slopeI]; if (!q) return false;
+    const d = Math.floor(b.o.x / 100) - Math.floor(q.x / 100); return d > 0 || (d === 0 && b.i > s.slopeI);
+  }
+  // a floor that has come up under him this tick (more than gravity's own step) has lifted him before the pad throws him: from its top, not from where
+  // gravity alone took him (63521554 in GD, 2026-12-26, tick 2097: 0.495; 34851342, 10624: 0.372; 151575889, 3921: 0.270; 143490003, 2437: 0.253;
+  // 27694897, 7881: 0.089; 152499624, 8793: 0.103). GDLM_PADRISE=0 = from gravity's step
+  const PADRISE = ENV.GDLM_PADRISE !== "0";
+  // where a pad throws him from: sat = he sat or landed on this tick, slopeY = where gravity's step alone takes him off a slope (null: on none)
+  function padFrom(w, s, b, m, sat, cubeSat, yl, yMoved, carried, gPad, slopeY, vy0) {
+    if (PADORDER && m === "cube" && slopeY !== null && s.y === yl && (s.slopeRise > 0 || slopeFirst(w, s, b))) return;
+    if (PADRISE && sat && !carried && s.y === yl && vy0 === 0 && (yl - yMoved) * s.grav > 0.06) return;
+    if (sat && s.vy * (BALLPAD ? gPad : s.grav) > 0 && s.y === yl) s.y = yMoved - (RIDE3 && cubeSat ? carried : 0);
+    if (PADSLOPE && m === "cube" && slopeY !== null && gPad === 1 && s.vy > 0 && (s.y === yl || (cubeSat && vy0 < 0)) && s.mode === m) s.y = slopeY;
+  }
+  const STACKLAND = ENV.GDLM_STACKLAND !== "0";
+  const bySec = (a, b) => secOf(b) - secOf(a) || b.yc - a.yc || b.i - a.i;
+  // GD keeps a pointer to the block the cube stood on last, so where a trigger has moved that block since, the snap compares
+  // with the place it is at NOW (Dash played in GD 2026-12-24, tick 484: the platform left at x 524.8 had swung to 511.8, no
+  // snap; measured from where it was at the landing the sim moved 1 unit). GDLM_SNAPNOW=0 = the place at the landing
+  const SNAPNOW = ENV.GDLM_SNAPNOW !== "0";
+  function snapBlockNow(w, s) {
+    if (!w.dyn || !w.dyn.length) return;
+    if (w._dynIxOf !== w.dyn) { w._dynIxOf = w.dyn; w._dynIx = new Map(w.dyn.map(d => [d.i, d])); }
+    const d = w._dynIx.get(s.snapI);
+    if (!d) return;
+    const p = poseOf(w, s, d.o, d.groups, d.rots, poseCache(w, s));
+    s.snapCx = (d.x0 + d.x1) / 2 + p[0] - d.o.x; s.snapCy = (d.y0 + d.y1) / 2 + p[1] - d.o.y;
+  }
+  // a landed cube eases into square over ~0.1 s (measured on his recording, VISUALS.md "Render vs game": 0.12 of what is left a
+  // tick), so a jump off a quick landing leaves at the angle it still has, and a turned box is met at that angle (Dash's GD run:
+  // the turning spider portal at tick 773 is missed). GDLM_LANDEASE=0 = square at once, any other number = that share a tick
+  // a ship turns towards the way it flies, a share of the difference each tick, and its box at a turned portal, hazard or orb is
+  // turned that far (four ship -> turned portal samples in GD, 2026-12-25: Geometrical Dominator tick 13903, ladder 27929950 at 3167,
+  // 3618, 4037). The share is 0.0375 at every speed and size (18,000 ticks of the ladder plays in GD, 2026-12-25; it was fitted at 0.025 on
+  // those four ticks before, which took Magic #2's and Submerged's turned portals a tick off). GDLM_SHIPTURN=1 = along the flight at once
+  const SHIPTURN = ENV.GDLM_SHIPTURN === undefined ? 0.0375 : +ENV.GDLM_SHIPTURN;
+  // the wave turns the same way: 0.0625 of the difference a tick, a mini one 0.1 (4,000 ticks of the same plays). GDLM_WAVETURN=0 = at once
+  const WAVETURN = ENV.GDLM_WAVETURN !== "0";
+  const WAVEBUFFER = ENV.GDLM_WAVEBUFFER === "1", SHIPBUFFER = ENV.GDLM_SHIPBUFFER === "1";
+  // the share is 0.13125 x the speed's factor (0.7 / 0.9 / 1.1 / 1.3 / 1.6): 3,380 ticks of the ladder plays in GD, 2026-12-25 (4x by the rule)
+  const LANDEASE = ENV.GDLM_LANDEASE === undefined ? null : +ENV.GDLM_LANDEASE, EASE = [0.7, 0.9, 1.1, 1.3, 1.6].map(f => 0.13125 * f);
+  // THE CUBE'S SPIN IN THE AIR (every Run 13 play in GD, 2026-12-25): 1.7308 degrees a tick, a mini one 2.25, at every speed. Its direction is set
+  // when he leaves the ground and by every orb and pad, against his gravity; a blue orb or pad sets it by the gravity from BEFORE its flip (150
+  // of 150), and a gravity portal leaves it alone (81 of 82). GDLM_AIRSPIN=0 = always by the gravity of the moment, half a turn a jump
+  const AIRSPIN = ENV.GDLM_AIRSPIN !== "0";
+  // ...an orb turns the spin on the tick it throws him, and a button held into it one tick earlier (GD takes that orb at the end of the tick
+  // before, ahead of its turn): all 37 orbs that change the spin in the run 15 plays in GD, 2026-12-26. A gravity portal met on the same
+  // tick does not turn it again. It matters where a turned portal or orb is met: Golden Haze (151575889), tick 3021.
+  // The state an orb was used on this tick, its spin before it, and if the press was a fresh one. GDLM_ORBSPIN=0 = one tick late
+  const ORBSPIN = ENV.GDLM_ORBSPIN !== "0";
+  let orbSpin = null, orbSpin0 = 0, orbFresh = true;
+  // THE SPIN IS SET WHEN IT STARTS (82 community plays in GD, 2026-12-25, the logged turn of every air tick): a cube that grows or shrinks in the
+  // air keeps the speed it left with (some 30 crossings), a cube thrown off a rising slope turns backwards at half speed (13 of 13), a ball
+  // thrown by a pad keeps its ground roll, and one thrown by an orb turns against it at 1 / sqrt 2 (some 50). GDLM_SPINKEEP=0 = by the size of
+  // the moment, a slope as an edge, and the ball's spin only changed by its gravity. On a slope the ball rolls 1 / cos(angle) as fast and keeps
+  // that when it rolls off the end (1.118 and 1.414: 6 plays, 400 ticks)
+  const SPINKEEP = ENV.GDLM_SPINKEEP !== "0", spinOf = s => (s.mini ? 2.25 : 1.7308);
+  // the ball an orb or a pad threw this tick
+  let ballBy = null, ballPad = false;
+  // A PLAYER WHO BECOMES A ROBOT, SPIDER OR UFO STARTS LEVEL (rot 0 on the portal's tick, 11 of 11 in the same plays); the ball keeps the
+  // cube's turn, the ship, wave and swing start from 0 too (below). GDLM_ENTRYROT=0 = the turn he had
+  const ENTRYROT = ENV.GDLM_ENTRYROT !== "0", LEVELIN = { robot: 1, spider: 1, ufo: 1 }, LEVEL0 = ENV.GDLM_LEVEL0 !== "0", TILTS = { ship: 1, wave: 1, ufo: 1 };
+  const CARRY = ENV.GDLM_CARRY !== "0", CARRYMODE = ENV.GDLM_CARRYMODE !== "0";
+  // the moving block under the player's feet and how far its triggers have it now (see CARRY in stepOne)
+  // how far a block stands from its built height. A turned or scaled one is built afresh where it is and says mx = my = 0: read as "back at its
+  // built height" it dropped the cube riding it by the whole move (Leisure 149517742 at tick 4611, a platform 164 up that an area scale 3008
+  // starts to grow; the cube fell 164 in one tick). GDLM_SCALERIDE=0 = my alone
+  const SCALERIDE = ENV.GDLM_SCALERIDE !== "0", upOf = b => (SCALERIDE && b.up0 !== undefined ? b.up0 : b.my || 0);
+  // GDLM_SINKSLOPE: ...and the slope: a cube climbing a slope a trigger takes down goes down with it and stays on its line every
+  // tick (152803582 in GD, tick 12000 on; the sim's left it two ticks in three, so a press there found no ground). =0: blocks only
+  const SINKSLOPE = ENV.GDLM_SINKSLOPE !== "0";
+  // a player let down on a rising slope's lone tip stands on the tip's level for a tick (CUBETIP, BALLTIP, SHIPTIP in stepOne)
+  function onTip(s, b, h) {
+    if (!(s.y - h < b.y1 - TIP_DEEP && s.y - h >= b.y1 - C.SNAP - 2)) return false;
+    s.y = b.y1 + h; s.vy = 0; s.grounded = true; s.onSlope = true; s.slopeRise = b.rise; s.slopeI = b.i; s.slopeEdge = true;
+    return true;
+  }
+  // the ball's tip (BALLTIP) upside down: flying up past the low end of a ceiling slope that nothing sloped carries on from, it is held at the tip a
+  // tick and thrown off at -2.222, a level block behind the tip or not (snow 137210453 in GD, 2026-12-26, ticks 260-262; the sim had put it
+  // on the block). ONE sighting. GDLM_UDBALLTIP=0 = the block takes it
+  function udBallTip(s, b, objs, h, y, wasSlope, sp) {
+    if (s.grav === 1 || s.mini || !(b.down > 0)) return false;
+    if (s.cslEdge === b.i && s.cslXe === undefined) { s.cslEdge = undefined; s.y = Math.min(s.y, b.y0 - h); s.grounded = false; s.vy = -launchOff(b.rise, sp, 0, "ball"); return true; }
+    if (wasSlope || s.vy < 0 || s.cslXe !== undefined || s.x + 15 * Math.tan(Math.atan(b.rise) / 2) <= b.x1 || s.x - h >= b.x1 || y + h <= b.y0 + TIP_DEEP || y + h > b.y0 + C.SNAP + 2 ||
+        objs.some(q => q !== b && q.kind === "slope" && q.ceil && Math.abs(q.x0 - b.x1) < 0.5 && Math.abs((q.down > 0 ? q.y1 : q.y0) - b.y0) < 0.5)) return false;
+    s.y = b.y0 - h; s.vy = 0; s.grounded = true; s.cslRise = b.rise; s.cslEdge = b.i; return true;
+  }
+  // the feet are too far under a rising slope's foot for the slope to take the player (SLOPE_FOOT, UFODEEP: in the floor slopes of stepOne)
+  const SLOPE_FOOT = ENV.GDLM_SLOPE_FOOT !== "old";
+  const underFoot = (s, m, h, b) => !SLOPE_OLD && LAND && b.up > 0 && SLOPE_FOOT && s.x + h * Math.tan(Math.atan(b.rise) / 2) < b.x0 && s.y - h < b.y0 - (UFOFOOT && m === "ufo" ? UFODEEP : LAND);
+  // a ship or UFO climbing a floor slope is not lifted by a block level with the slope's high end just behind it, the UFO not by the one under
+  // the slope that follows either (SHIPRIDE, UFORIDE)
+  const climbsPast = (m, s, b, objs) => (m === "ship" ? SHIPRIDE : UFORIDE && m === "ufo") && s.grav === 1 && objs.some(q => q.i === s.slopeI && q.kind === "slope" && !q.ceil && q.up > 0 &&
+    ((Math.abs(q.y1 - b.y1) < 0.5 && Math.abs(q.x1 - b.x0) < 0.5) || (m === "ufo" && Math.abs(q.y0 - b.y1) < 0.5 && Math.abs(q.x0 - b.x0) < 0.5)));
+  // the speed on a floor slope: the slope's own, but a ship's or UFO's going up is at least 2 with the button down and 0 without
+  const climbV = (m, s, b, held, vy, slopeV) => (m === "ship" ? SHIPRIDE : UFORIDE && m === "ufo" && s.grav === 1) && b.up > 0 ? (held ? Math.max(vy, 2) : 0) : slopeV;
+  function standOn(s, b) { s.gI = b.dyn ? b.i : undefined; s.gMy = upOf(b); }
+  // the solids are met one after another, so once he stands on one, a block whose top is lower is no longer touched: neither compared with
+  // nor remembered (151575889 in GD, 2026-12-25: tick 1504 stands on a line at 150 with a block's top at 149.28 under it, and the jump off it
+  // snaps from the line at 1599). GDLM_LOWLAND=0 = every top he came down on in the tick
+  const LOWLAND = ENV.GDLM_LOWLAND !== "0";
+  function stoodOn(s, list) {
+    let top = -Infinity;
+    return list.filter(b => { const f = s.grav === 1 ? b.y1 : -b.y0; if (f < top - 1e-6) return false; top = f; return true; });
+  }
+  function applySnap(w, s, b) {
+    const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+    if (s.snapI !== undefined && s.snapI !== b.i && !s.snapNo) {
+      if (SNAPNOW) snapBlockNow(w, s);
+      const P = SNAP_PAT[s.sp] || SNAP_PAT[1], mx = P.max, side = s.mini && s.sp >= 1 && s.sp <= 3 ? 90 : P.side;
+      const dx = cx - s.snapCx, dy = (cy - s.snapCy) * s.grav;
+      const hit = (Math.abs(dx - side) <= mx && Math.abs(dy - 30) <= mx) || (Math.abs(dx - P.far) <= mx && Math.abs(dy + 30) <= mx) ||
+        (Math.abs(dx - P.near) <= mx && Math.abs(dy - 60) <= mx);
+      if (hit) { const tx = cx + s.snapD; s.x = Math.abs(tx - s.x) > mx ? s.x + Math.sign(tx - s.x) * mx : tx; if (F32X) s.x = Math.fround(s.x); }
+    }
+    s.snapI = b.i; s.snapCx = cx; s.snapCy = cy; s.snapD = s.x - cx; s.snapNo = b.oneway || undefined;
+  }
+  function waveHeadOn(s, surf, ceil) {
+    const k = Math.sign(s.vy) * (s.mini ? 2 : 1);
+    const a = (ceil ? Math.atan(k) - Math.atan(surf) : Math.atan(surf) - Math.atan(k)) * 180 / Math.PI;
+    return a > 67.5;
+  }
+  // a wave's face carries on past b's end (a seam to the next block of the same face is not an end)
+  function faceGoesOn(objs, b, x) {
+    for (const c of objs) if (c !== b && c.kind === "solid" && c.x0 <= x && x <= c.x1 && (Math.abs(c.y1 - b.y1) < 0.5 || Math.abs(c.y0 - b.y0) < 0.5)) return true;
+    return false;
+  }
+  function usedNear(O, used, lim) { const out = []; for (const i of used) if (O[i].x > lim) out.push(i); return out; }
+  // Parts of stepOne kept as functions of their own: V8 never optimizes a function over 61,440 bytes of bytecode, and a stepOne past that
+  // runs every tick at half speed (2026-12-25; tests/fast_states.js measures it, PERF.md "The size of stepOne").
+  // the vertical speed of one tick, by mode
+  // a force block's push comes after the tick's gravity and speed cap: a cube falling through one goes at 15 + the push (apokalipszis 143490003 in GD,
+  // 2026-12-25, ticks 9756-9770: 1.8 a tick, -16.800; Dash, ticks 21511-21521: 0.945, 15.945). GDLM_FORCECAP=0 = capped with it
+  const FORCECAP = ENV.GDLM_FORCECAP !== "0";
+  // ...and a ship pushed past its fall limit keeps going faster, then comes back 0.086 a tick instead of being cut to the limit (143490003 in GD, 2026-12-26,
+  // ticks 9768-9800: -8.4 to -15.24 through the block, then -15.154, -15.068). GDLM_FORCEFLY=0 = cut to it
+  // The push is weighed by the mode that spends it, not the one that touched the block: the cube's last touch pushed the ship by the ship's share (9768)
+  const FORCEFLY = ENV.GDLM_FORCEFLY !== "0", FORCE_SHIP = ENV.GDLM_FORCESHIP === "old" ? 1 : FORCEFLY ? 0.47 : 0.469;
+  const forceShare = m => (m === "ball" || m === "spider" || m === "swing" ? 0.6 : m === "robot" ? 0.9 : m === "ship" ? FORCE_SHIP : 1);
+  const forceOf = (s, m) => (FORCEFLY ? Math.round(s.fPend * forceShare(m) * 1000) / 1000 : s.fPend);
+  function speedOf(w, s, inp, m, sp, bugGrav, noGrav) {
+    if (s.dashing) {
+      // GD's PlayerObject::startDashing (gdsolver's port of the disassembly, dp/src/dp/upd.hpp): the line is the ring's angle on
+      // screen, a = -rot (+180 for flipX), mirrored into (-90, 90], clamped to +-70; dy per x = sin a / |cos a| (tan), and the
+      // player's gravity plays no part (an upside-down cube on Dash's -45 degree ring at block 444 dashes UP over the wall).
+      // GDLM_DASH_OLD=1 = the old rule (sin, times the gravity)
+      s.vy = ENV.GDLM_DASH_OLD === "1" ? Math.sin(-s.dashAngle) * sp.x / 0.9 * s.grav : dashSlope(s.dashDeg || 0) * sp.x / 0.9;
+    } else if (m === "ship") {
+      // gdp updateJump: vy += -a * g * dts * flip * b. "Falling" uses the speed's own gravity.
+      // GD's playerIsFallingBugged: the switch is at +2g in WORLD terms, also upside down (gdsolver
+      // measured it: flipped, the player-frame threshold is -2g, not a mirror of the upright one)
+      // Upside down, the ship (held or released) mirrors it like the UFO (2026-11-26, auto lab v13 probe log, tick 17297: a flipped
+      // ship released at vy -1.22 pulls 0.069 a tick, the 0.8 factor, where the world-frame rule gave 1.2).
+      // GDLM_SHIP_FLIP=old = the old rule.
+      // Only in a level with "Fix Gravity Bug" on (w.fixGrav, see makeWorld): the mains and the user's ToE2 / Hexagon /
+      // Deadlocked runs keep the world-frame rule (their released flipped ships pull 1.2 below 2g).
+      const falling = s.grav < 0 && (w.base || w).fixGrav && ENV.GDLM_SHIP_FLIP !== "old" ? s.vy * s.grav <= 2 * sp.g : s.vy * s.grav <= 2 * sp.g * bugGrav;
+      // a released ship falling past the down cap with the accelerating flag kept (s.boost) is pulled back as if held (+0.086 a
+      // tick at 1x size): GLUNGUS GD run 3, 2026-12-16, ticks 6408-6440, -10.14 back to -7.77. GDLM_SHIPOVER=old = gravity
+      const over = !inp.held && s.boost && SHIPOVER && s.vy * s.grav < (s.mini ? -7.529 : C.SHIP_DOWN);
+      // ...and its mirror: a held ship thrown past the up cap (a red pad, 10.08) comes back at 0.069 a tick, let go at 0.103 as ever: Astro
+      // III (144922805) in GD, 2026-12-25, ticks 116-122. GDLM_SHIPOVERUP=0 = held pulls it up still (the old rule)
+      const overUp = inp.held && SHIPOVERUP && s.vy * s.grav > (s.mini ? 9.412 : C.SHIP_UP);
+      const a = overUp ? 0.8 : inp.held || over ? -1 : (falling ? 0.8 : 1.2), bb = inp.held && !over && !overUp ? (falling ? 0.5 : 0.4) : 0.4;
+      s.vy = q3(s.vy - a * C.SHIP_G * (s.gmod || 1) * C.DTS * s.grav * bb / (s.mini ? 0.85 : 1));
+      clampFly(s, inp.held);
+    } else if (m === "ufo") {
+      // gravity 0.086 while falling or slow, 0.129 while rising fast (gdsolver's UfoModel). Upside down the threshold is
+      // the mirror (+2g in the player's frame): the auto lab's v10 probe log, a flipped UFO from rest pulls 0.086 a tick
+      // where the world-frame rule gave 0.129 (PHYSICS.md "The auto beat lab log"). Only with "Fix Gravity Bug" (w.fixGrav). GDLM_UFO_FLIP=old = the old rule.
+      const falling = s.grav < 0 && (w.base || w).fixGrav && ENV.GDLM_UFO_FLIP !== "old" ? s.vy * s.grav <= 2 * sp.g : s.vy * s.grav <= 2 * sp.g * bugGrav;
+      s.vy = q3(s.vy - (falling ? 0.4 : 0.6) * C.SHIP_G * (s.gmod || 1) * C.DTS * s.grav / (s.mini ? 0.85 : 1));
+      clampFly(s);
+    } else if (m === "wave") {
+      // straight lines, up while held and down when not: one unit up per unit forward (45 degrees),
+      // two for mini (gdsolver; the user's Deadlocked video: a mini wave's trail is 2.00:1). y moves
+      // vy * 0.225 a tick and x speed * 0.25, hence the 0.25 / 0.225.
+      // GD keeps the wave's y speed at +-speed (what a following mode inherits, no mini factor) and
+      // moves y by the line itself
+      const dir = s.grav * (inp.held ? 1 : -1);
+      s.vy = dir * sp.x; s.waveDy = dir * sp.x * C.DT * (s.mini ? 2 : 1);
+    } else if (m === "swing") {
+      // a press flips gravity (SWINGNOW), keeping 80% of the speed; gravity 0.086; |vy| <= 8
+      if (s.swingPend && (SWINGNOW || !inp.press)) { s.swingPend = false; s.grav = -s.grav; s.vy *= 0.8; s.grounded = false; s.act = "swing"; }
+      s.vy = q3(s.vy - (s.mini ? 0.6 : 0.4) * C.SHIP_G * (s.gmod || 1) * C.DTS * s.grav);
+      // a red orb or red pad throws it past its cap of 8 until it has slowed down by itself (the orb lab: 126 and 202 high)
+      if (s.boost && (!SWINGORB || Math.abs(s.vy) <= C.SHIP_UP)) s.boost = false;
+      if (!s.boost) s.vy = Math.max(-C.SHIP_UP, Math.min(C.SHIP_UP, s.vy));
+    } else if (!noGrav) {
+      // cube: the speed's gravity; ball and spider 0.6 x 0.958; robot 0.9 x the speed's
+      const g = (m === "ball" || m === "spider" ? C.SHIP_G * 0.6 : m === "robot" ? sp.g * 0.9 : sp.g) * (s.gmod || 1);   // gravity trigger 2066
+      s.vy = q3(s.vy - g * C.DTS * s.grav);
+      if (dropUp !== s && s.vy * s.grav < -C.MAX_FALL) s.vy = -C.MAX_FALL * s.grav;
+      dropUp = null;
+    }
+  }
+  // a cube on a slope stands square to the slope, not to the grid, and leaves it turned that way (91446593 in GD, 2026-12-26, ticks 62-177: 135 on a
+  // falling 45-degree slope, 45 on after its pad, so it met a turned speed portal a tick sooner). GDLM_SLOPETURN=0 = square to the grid
+  // It turns there more slowly than on flat ground: 0.0603 of what is left a tick at x speed 0.7, 0.0772 at 0.9, 0.1351 at 1.6 (900 ticks of 12
+  // plays, the same to the fourth digit; 1.1 and 1.3 between them by the curve through the three)
+  const SLOPETURN = ENV.GDLM_SLOPETURN !== "0";
+  const EASESLOPE = [0.7, 0.9, 1.1, 1.3, 1.6].map(f => 1 / (11.42 / f + 0.262));
+  // the drawn turn of the player after a tick (GD's hitbox of a turned cube follows it)
+  // a cube thrown off a slope spins back at half speed, also when it goes through a portal on that tick (76421638 in GD, 2026-12-26, tick 742, a
+  // teleport portal: -1.125 a tick, and a small turned spike that kills the upright cube at 1695). GDLM_SPINPORTAL=0 = as after a jump
+  const SPINPORTAL = ENV.GDLM_SPINPORTAL !== "0";
+  function turnOf(s, m, sp, px0, py0, grav0) {
+    // looks only: half a turn per jump, square on landing
+    // a ship, wave or UFO that becomes a cube or ball starts level, a ball that becomes a cube at 0 or, upside down, at 180; the cube keeps
+    // its turn into the ball (158 portals in the ladder plays in GD, 2026-12-25). GDLM_LEVEL0=0 = it keeps the turn it had
+    const reset = LEVEL0 && s.mode !== m && ((TILTS[m] && (s.mode === "cube" || s.mode === "ball")) || (m === "ball" && s.mode === "cube"));
+    if (reset) s.rot = m === "ball" && s.grav < 0 ? 180 : 0;
+    if (s.mode === "ship") {
+      const dx = s.x - px0, dy = s.y - py0, near = Math.abs(dx) + Math.abs(dy) < 30;   // not along a teleport
+      const to = SHIPTURN === 1 || !near ? -Math.atan2(s.vy * C.DTS, sp.x * C.DT) * 180 / Math.PI : -Math.atan2(dy, dx) * 180 / Math.PI;
+      s.rot = SHIPTURN === 1 || !near ? to : (m === "ship" ? s.rot : 0) + (to - (m === "ship" ? s.rot : 0)) * SHIPTURN;
+    }
+    else if (WAVETURN && s.mode === "wave") {
+      const dx = s.x - px0, dy = s.y - py0, from = m === "wave" ? s.rot : 0;
+      if (Math.abs(dx) + Math.abs(dy) < 30) s.rot = from + (-Math.atan2(dy, dx) * 180 / Math.PI - from) * (s.mini ? 0.1 : 0.0625);
+    }
+    // THE BALL ROLLS (Vertical Collab 2 152895958 and WORLDWIDE 145352194 in GD, 2026-12-25, every tick of 2,630): on the ground 2.5 degrees
+    // a tick at 1x, 3.11 at 2x (with the x speed), the way its gravity rolls it; in the air it keeps its spin, a gravity change makes it
+    // 1 / sqrt 2 of that the same way as before the change; a player who turns ball in the air does not spin until he lands. A mini
+    // ball rolls 1.25 times as fast: measured on 2,000 ticks of the ladder plays (Deadlocked's tick 8997 agrees). GDLM_BALLSPIN=0 = turned like the cube
+    else if (BALLSPIN && s.mode === "ball") {
+      const roll = 2.5 * sp.x / SPEEDS[1].x * (s.mini ? MINISPIN : 1);
+      if (s.grounded) s.spin = s.grav * roll * (SPINKEEP && s.onSlope && s.slopeRise ? Math.hypot(1, s.slopeRise) : 1);
+      else if (ballBy === s) s.spin = ballPad ? s.grav * roll : -s.grav * roll * Math.SQRT1_2;
+      else if (m !== "ball") s.spin = s.wasG ? s.grav * roll : 0;
+      else if (s.grav !== grav0) s.spin = -s.grav * roll * Math.SQRT1_2;
+      if (!reset) s.rot += s.spin || 0;
+    }
+    else if (ENTRYROT && s.mode !== m && LEVELIN[s.mode]) s.rot = 0;
+    else if (DASHTURN && s.mode === "cube" && (s.dashing || s.dashTurn !== undefined)) {
+      if (s.dashing) { s.rot = s.dashDeg || 0; s.dashTurn = (s.dashTurn || 0) + s.grav * 3.85; }
+      else { s.rot = s.dashTurn; s.dashTurn = undefined; }
+      s.spin = undefined;
+    }
+    else if (s.grounded || s.dashing) {
+      const A = SLOPETURN && s.mode === "cube" && s.onSlope && s.slopeRise ? -s.grav * Math.atan(s.slopeRise) * 180 / Math.PI : 0, q = Math.round((s.rot - A) / 90 - Math.sign(s.rot - A) * 1e-6) * 90 + A, share = LANDEASE === null ? (A ? EASESLOPE[s.sp] : EASE[s.sp]) : LANDEASE;
+      s.rot = !share || Math.abs(q - s.rot) < 0.05 ? q : s.rot + (q - s.rot) * share; s.spin = undefined;
+    }
+    else if (AIRSPIN && s.mode === "cube") {
+      const step = spinOf(s), late = !ORBSPIN && orbSpin === s;
+      if (!SPINKEEP && s.spin) s.spin = Math.sign(s.spin) * step;
+      if (late) s.rot += orbSpin0 || 0;
+      if (s.spin === undefined || m !== "cube") s.spin = s.grav * step * (SPINKEEP && !late && (!s.act || (SPINPORTAL && / portal$/.test(s.act))) && m === "cube" && s.vy * s.grav > 1 ? -0.5 : 1);
+      if (!late && !(reset && m === "ball")) s.rot += s.spin;
+      if (ORBSPIN && orbSpin === s && !orbFresh && orbSpin0) s.rot += s.spin - orbSpin0;
+    }
+    else if (!(ENTRYROT && LEVELIN[s.mode])) s.rot += s.grav * 180 * C.DTS / (2 * sp.yStart * MF(s) / sp.g); // half a turn per flat jump (mini: 0.8 of the time)
+  }
+  function coinsMissed(w, s) {
+    // a coin route (w.needCoins, set by the caller): in the unturned frame, a coin passed without it is a dead end
+    // (gdsolver's rule; not judged in turned frames, where travel may come back to it)
+    if (!s.dead && (w.base || w).needCoins && !s.hd) for (const c of coinList(w)) if (!((s.coins || 0) & (1 << c.k)) && s.x - 15 > c.x1 + 30) { s.dead = true; s.why = "missed coin " + (c.k + 1); s.killer = c.o; break; }
+    // coin gates (tools/coinseed.js; w.coinGates set by the caller): a coin seeded at itself names the mode and band it is taken
+    // in, so the portal that sets them; passing that portal in another mode or band, before the coin is taken, is a dead end there (judged in the 30 units
+    // just past it: what comes after is the route's own business)
+    // (Stereo Madness 3rd coin: the ship portal hidden in the roof at x 24045, 8 s before the coin)
+    if (!s.dead && (w.base || w).coinGates && !s.hd) for (const g of (w.base || w).coinGates) if (!((s.coins || 0) & (1 << g.k)) && s.x - 15 > g.x + 30 && s.x - 15 <= g.x + 60 && s.x < g.cx && !(s.mode === g.mode && (g.floorY == null || s.floorY === g.floorY))) { s.dead = true; s.why = "missed coin gate " + (g.k + 1); break; }
+  }
+  // AN UPSIDE-DOWN SHIP OR UFO ON A FLOOR SLOPE: the mirror of the upright one under a ceiling slope (shipGd in stepOne): 15 / cos(angle) over the
+  // line, its speed into the slope gone (3 of 3 in GD, 2026-12-25: 4259126 P2 tick 27083, a falling 2:1 slope met at -3.18: vy 0, off it a tick
+  // later; 34447420 tick 5038 and 44063088 tick 9717, turned over on a steep rising one: carried up it, held level with its top for a tick, thrown
+  // off at 3.919). Before, it flew through the slope. A mini one is unmeasured but for its death on a rising 45-degree one (FLIPHEAD).
+  // GDLM_FLIPSHIP=0 = the old pass. Returns 2 = on it this tick, 1 = done with it, 0 = not on it
+  const FLIPSHIP = ENV.GDLM_FLIPSHIP !== "0";
+  // a cube that rides a slope down onto the ground goes on down the slope's line, below the ground, until its foot point is (its half - the foot
+  // offset) past the slope's end (11.46 on a 2:1 slope), then stands on the ground with the slope's speed for one tick. Two plays, both 2:1:
+  // 39853981 at 0.5x (ticks 490-498, down to 11.215) and 25886024 at 1x (1990-1996, down to 11.255), 2026-12-25. Other angles by the same
+  // offset, mini cubes and other modes UNMEASURED (mini and other modes keep the old way). GDLM_SLOPEGROUND=0 = the ground stops him at once
+  const SLOPEGROUND = ENV.GDLM_SLOPEGROUND !== "0";
+  // an H block (1859) at the ground makes it safe for the head of an upside-down cube, as it does a block's underside: Swaggy (152702190) has
+  // rows of them under the ground (y -15) where one lands at vy -2.76 and -2.97 (ticks 1289 and 1460), stands there and goes on.
+  // The robot by the same rule is UNMEASURED. GDLM_HGROUND=0 = it dies there too
+  const GROUNDSNAP = ENV.GDLM_GROUNDSNAP || "1";
+  const HGROUND = ENV.GDLM_HGROUND !== "0", headSafe = (s, objs) => s.hArm > 0 || objs.some(b => b.kind === "modifier" && b.d.mod === "headSafe" && touching(s, b));
+  // the ground, a player whose feet are at or under it (called by stepOne)
+  function ground(s, m, h, objs, sp, wasSlope) {
+    // A flipped ROBOT dies at any speed into the ground: auto beat 2 v3's probe log, tick 3540, a flipped mini robot at vy
+    // -1.94 dies on the ground (no object); the cube's soft touch (~-1.7 in GDLM 67) lives. GDLM_FLIP_ROBOT=old = the cut.
+    // The cube dies there at any speed too: -1.68 (GDLM 77, station 19) and -2.54 (149027 in GD, 2026-12-26, tick 8121), and no logged play
+    // has one that lives; the soft touch in GDLM 67 was read off a video. GDLM_FLIP_SOFT=old = only faster than 4
+    if (s.grav === -1 && (m === "cube" || m === "robot") && (s.vy < -FLIP_GROUND_KILL || (m === "robot" && s.vy < 0 && ENV.GDLM_FLIP_ROBOT !== "old") || (h - s.y > 0.7 && ENV.GDLM_FLIP_DEPTH !== "old")) && ENV.GDLM_FLIP_GROUND !== "old" && !(HGROUND && headSafe(s, objs))) { s.dead = true; s.why = "ground, upside down"; s.killer = null; return; }
+    if (GROUNDSNAP === "all" || (GROUNDSNAP !== "0" && s.grav === -1)) s.snapI = undefined;
+    const b = SLOPEGROUND && wasSlope && m === "cube" && !s.mini && s.grav === 1 && s.slopeRise < 0 && s.act !== "jump" ? objs.find(q => q.i === s.slopeI && q.kind === "slope" && !q.ceil && q.up < 0) : null;
+    if (b && Math.abs(b.y0) < 0.5) {
+      const line = slopeTop(b, s.x, undefined, h);
+      if (line !== null && s.x - h + h * Math.tan(Math.atan(b.rise) / 2) <= b.x1) { s.y = line + h; s.vy = -sp.x * b.rise / 0.9; s.grounded = true; s.onSlope = true; return; }
+      s.y = h; s.vy = -sp.x * b.rise; s.grounded = true; return;
+    }
+    s.y = h; if (s.grav === 1) { s.vy = Math.max(s.vy, 0); s.grounded = s.vy === 0; } else s.vy = Math.max(s.vy, 0);
+  }
+
+  // ...and one whose centre is inside the slope's box is pushed out onto it however deep, as an upright player is (SLOPEPUSH): a mini wave turned into a
+  // full-size UFO inside a 2:1 slope goes 24 up in one tick, onto its top (91791295 in GD, 2026-12-26, tick 5817, second player). GDLM_FLIPDEEP=0 = 17 at most
+  const FLIPDEEP = ENV.GDLM_FLIPDEEP !== "0";
+  function flipShip(s, b, h, inp, sp, rideT) {
+    const m = s.mode, M = { x0: b.x0, x1: b.x1, y0: -b.y1, y1: -b.y0, rise: b.rise, down: b.up }, bot = slopeBottom(M, s.x, undefined, true);
+    if (bot === null) return 0;
+    const kk = 15 * Math.tan(Math.atan(b.rise) / 2), edge = b.up > 0 ? s.x + kk > b.x1 : s.x - kk < b.x0, Y = h - s.y;
+    if (edge && s.cslEdge === b.i) {
+      if (Y > M.y0 - 1) { s.vy = launchOff(b.rise, sp, rideT, m); s.y = Math.max(s.y, b.y1 + h - 0.5); }
+      s.cslEdge = undefined; return 1;
+    }
+    if (edge && s.cslXe === undefined && Y <= M.y0 + TIP_DEEP && Y > M.y0) return 1;
+    if (!(Y > bot && (Y <= bot + C.SNAP + 2 || (FLIPDEEP && s.x > b.x0 && s.x < b.x1 && s.y < b.y1)) && -s.vy >= (b.up > 0 ? -sp.x * b.rise / 0.9 : 0) - 1e-6)) return 0;
+    s.y = h - bot; s.vy = b.up > 0 && !inp.held ? Math.max(s.vy, 2) : m === "ufo" ? Math.max(s.vy, 0) : 0;
+    s.cslRise = b.rise; s.cslY0 = M.y0; s.cslXe = b.up > 0 ? b.x1 : -b.x0; s.cslEdge = edge ? b.i : undefined;
+    return 2;
+  }
+  // ...so a pad under the edge of the block a cube lands on throws it from where it had fallen to, and it never lands (Nullspace 146888885 in GD,
+  // 2026-12-25, tick 13016: a pink pad 15 under a slab's top, the cube 12 into the slab's side). PADLIFT is the same order.
+  // GDLM_PADFIRST=0 = the landing first
+  const PADFIRST = ENV.GDLM_PADFIRST !== "0";
+  function underPad(s, b, y) { const y0 = s.y; s.y = y; const t = touching(s, b); s.y = y0; return t; }
+  // An upside-down cube on a ceiling slope that climbs away is carried on along the slope's line past its high end until its centre is level with the
+  // slope's top; where another slope begins meanwhile it is on whichever puts it lower (GD, 2026-12-25: 44063088 ticks 812-827, a 2:1 slope with
+  // nothing after it; 43537990 ticks 6865-6888, a 45-degree slope after a 2:1 one: level at the new slope's foot, two ticks on it, then the old
+  // line again up to its top). The tick after that top it is thrown on
+  // at 0.9 of its climbing speed, as off a floor slope (43537990 tick 6889: 2.597; the same 0.9 in 15 plays of cube, robot and spider). GDLM_UDEXT=0 = off at the slope's end
+  const UDEXT = ENV.GDLM_UDEXT !== "0";
+  const udLine = (b, x) => b.y0 + (x - b.x0) * b.rise - 15 * Math.hypot(1, b.rise);
+  const udPast = s => s.x - 15 * Math.tan(Math.atan(s.udS.rise) / 2) >= s.udS.x1 && udLine(s.udS, s.x) <= s.udS.y1 + s.udS.rise * 5;
+  function udCarry(s, m) { if (m === "cube" && !s.act && udPast(s)) s.y = Math.min(udLine(s.udS, s.x), s.udS.y1); }
+  // the corner of the next climbing slope, met while he is carried on past the last: it stops him under it, no more
+  function udNext(s, b, h) {
+    if (!(b.down < 0 && b.x0 > s.udS.x0 + 0.5 && udPast(s))) return false;
+    if (s.y + h > b.y0) { s.y = b.y0 - h; s.vy = 0; s.grounded = true; }
+    return true;
+  }
+  // an upside-down cube sliding down a ceiling slope into a steeper one is on whichever line is lower as soon as its box touches both, the
+  // steeper line drawn on past its high end (28794068 in GD, 2026-12-25, ticks 1167-1169, a 2:1 slope into a 45-degree one: 137.514,
+  // 136.467, 135.421 = the 45-degree line; not yet on 1166, where it was the higher of the two). GDLM_UDSTEEP=0 = once its foot point is past the end
+  const UDSTEEP = ENV.GDLM_UDSTEEP !== "0";
+  function nextSteeper(s, b, h, ud, was) {
+    if (!(UDSTEEP && ud && was && !s.mini && b.down > 0 && s.x + h > b.x0 && s.y + h > b.y0)) return false;
+    const line = b.y1 - (s.x - b.x0) * b.rise - h * Math.hypot(1, b.rise);
+    if (s.y <= line) return false;
+    s.y = line; s.vy = 0; s.grounded = s.onSlope = true; s.slopeRise = b.rise; return true;
+  }
+  // within 2 units under a climbing ceiling slope's foot: near enough to be taken by it
+  function nearClimb(s, b, m, h) {
+    return CEILSTICK && (m === "spider" || (UDEXT && m === "cube" && !s.mini)) && s.grav === -1 && s.cslXe !== undefined && b.down < 0 && s.x + h > b.x0 && s.x - h < b.x1 && s.y + h > b.y0 - 2 && s.y + h <= b.y0;
+  }
+  function udMark(s, b) { if (b.down > 0) s.udS = undefined; else if (!s.udS || (b.x0 < s.udS.x0 ? udLine(b, s.x) < udLine(s.udS, s.x) - 0.01 : Math.abs(udLine(b, s.x) - udLine(s.udS, s.x)) < 0.01)) {   // slopes in one line: the later one
+      s.udS = b; s.udX = s.x; } }
+  function udExtend(s, m) {
+    const b = s.udS, L = udLine(b, s.x);
+    if (m !== "cube" || s.mode !== m || s.grav !== -1 || s.mini || s.dead || s.act || s.x < b.x0 || Math.min(L, b.y1) > s.y + 2.5 * (s.x - s.udX) * b.rise + 1) { s.udS = undefined; return false; }
+    if (s.grounded && s.y < Math.min(L, b.y1) - 0.01) { s.udX = s.x; return false; }   // a block or another slope holds it lower
+    if (L > b.y1) { s.udS = undefined; s.udL = b.rise; }   // its centre level with the top: held there a tick, then free (43537990 ticks 6842 and 6888)
+    s.udX = s.x; s.y = Math.min(L, b.y1); s.vy = 0; s.grounded = true; s.cslRise = b.rise; if (s.cslXe === undefined) { s.cslXe = -b.x0; s.cslY0 = b.y0; } return true;
+  }
+  // the parts of a tick kept out of stepOne: V8 stops optimizing a function past 61440 bytes of bytecode (tests/fast_states.js)
+  function bandEdges(w, s, h, m, grew) {
+    // the band's floor and roof (in dual every mode has them: lib/dual.js) are safe to slide on (the wave's centre stays 10 off them)
+    const k = m === "wave" ? (s.mini ? 6 : C.WAVE_CLAMP) : h;
+    // a player that grew (mini -> normal) into the band's edge is pushed out and stops dead: the auto lab's v10 probe log,
+    // a flipped mini UFO 9.3 over the floor takes a normal size portal and the game has vy 0.000 there, rising from rest
+    // (the sim kept its 0.591 away from the floor). GDLM_GROW_STOP=old = only speed into the edge is stopped.
+    if (s.tpOut && s.y - k >= s.floorY && s.y + k <= s.ceilY) s.tpOut = false;
+    const slide = bandGap(w, s);
+    if (s.tpOut) ; else if (slide > 0) { if (s.y - k < s.floorY - slide) s.y = s.floorY - slide + k; else if (s.y + k > s.ceilY + slide) s.y = s.ceilY + slide - k; }
+    else if (s.y - k <= s.floorY) { s.y = s.floorY + k; if (s.vy < 0 || grew) s.vy = 0; s.grounded = s.grav === 1; }
+    if (!s.tpOut && !(slide > 0) && s.y + k >= s.ceilY) { s.y = s.ceilY - k; if (s.vy > 0 || grew) s.vy = 0; s.grounded = s.grav === -1; }
+  }
+  // ...but only while it goes no faster than 1.25 a tick (5 a frame): a block that drops quicker leaves him in the air, falling from rest (two plays in GD,
+  // 2026-12-26: 152602754, a spider on a block sinking faster and faster, still with it at 1.247 on tick 7967, left behind at 1.343 on 7968; 151247337,
+  // tick 453, a cube left by a drop of 2.26). MEASURED between 1.247 and 1.343. GDLM_CARRYMAX=0 = at any speed
+  const CARRYMAX = ENV.GDLM_CARRYMAX === "0" ? Infinity : +(ENV.GDLM_CARRYMAX || 1.25);
+  function goWith(s, objs, sp, h) {   // how far the block under him took him this tick
+    const g = objs.find((b) => b.i === s.gI), dy = g ? upOf(g) - s.gMy : 0;
+    if (Math.abs(dy) > CARRYMAX) return 0;
+    if (s.grav === 1 ? dy < 0 : dy > 0) {
+      // ...but not on the tick that takes the player past the last block moving with it (level 19 tick 5951)
+      const nx = s.x + sp.x * C.DT, face = s.grav === 1 ? "y1" : "y0";
+      if (objs.some((b) => b.kind === g.kind && upOf(b) === upOf(g) && Math.abs(b[face] - g[face]) < 0.01 && nx + h > b.x0 && nx - h < b.x1)) { s.y += dy; return dy; }
+    }
+    return 0;
+  }
+  function flipStands(w, s, h, body) {
+    for (const q of body) if (q.kind === "solid" && !q.oneway && touching(s, q)) {
+      const over = s.grav === 1 ? q.y1 - feetOf(s, h) : feetOf(s, h) - q.y0;
+      if (over >= 0 && over <= LAND) { s.y = s.grav === 1 ? q.y1 + h : q.y0 - h; s.vy = 0; s.grounded = true; standOn(s, q); applySnap(w, s, q); return; }
+    }
+  }
+  function stepOne(w, s, inp) {
+    const newMode = s.mode0 !== undefined && s.mode0 !== s.mode;   // a mode portal took him last tick
+    s.mode0 = s.mode; s.mini0 = s.mini;   // the size at the tick's start: portals that tick meet the player at it (PORTAL_SIZE0)
+    if (s.dead || s.done) return s;
+    // a cube that landed on the ground last tick cannot jump this tick (EXP_LW above)
+    // a cube that landed last tick and jumps now on a button held through the landing: GD jumps on this tick and the
+    // tick's move uses the full jump speed, no gravity yet (probe logs, 2026-11-26: GDLM 62 at step 11750 and Clubstep at
+    // 1110, positions exact to 0.001 that way; a fresh press keeps gravity on its first tick, 39 of 39 jumps exact). This
+    // replaces the old "wait a tick after a ground landing" (EXP_LW), which got the held bounce's 104 ticks from the wrong
+    // cause. GDLM_LANDJUMP=old gives the old rule back for measuring.
+    const landedLast = s.grounded && !s.wasG;
+    const freshLand = (FIRSTHOLD && !s.tick) || LJ_OLD && EXP_LW && landedLast && (EXP_LW === "all" || Math.abs(s.y - (s.grav === 1 ? 15 : -1e9)) < 1e-6);
+    s.wasG = s.grounded;
+    staticBand(w, s);
+    offsetBand(w, s);
+    const sp = SPEEDS[s.sp], h = halfOf(s), m = s.mode, grav0 = s.grav;
+    s.act = "";
+    // GD: a press arms both the jump buffer and the orb flag. The buffer stays armed while held
+    // (a held cube jumps again on every landing); the orb flag (s.ring) is used up by an orb, a
+    // pad, a jump, a ball tap, a UFO flap...: the modes other than cube need a fresh press.
+    // A DEAD HOLD (2026-12-03, the demon ladder: The Hell origin, probe run 1642, step 1728): GD's held-button state
+    // (m_jumpBuffered, +0x98d) is set only by a press, and a ball's tap, a spider's teleport or a ring taken as a ball /
+    // swing / spider clears it. The button stays down but the hold is spent: a cube that lands does not jump, a ship / wave /
+    // swing reads it as released, until the button is let go and pressed again (gdsolver upd.hpp, collide.hpp
+    // ringJumpWrites, "holdDead"). The game: a ball press held through a cube portal, the upside-down cube landed under a
+    // slab and SAT (vy 0) where the sim jumped. GDLM_HOLDDEAD=0 = the old rule.
+    // options 165 (2899): controls off = no press, no hold; a button still down when they come back counts as a press
+    const rawInp = inp;
+    if (s.noCtl) inp = { ...inp, press: false, held: false };
+    else if (s.noCtlWas && inp.held) inp = { ...inp, press: true };
+    s.noCtlWas = !!s.noCtl;
+    if (HOLD_DEAD) { if (inp.press || !inp.held) s.hDead = false; else if (s.hDead) inp = { ...inp, held: false }; }
+    // a press no longer re-arms the robot's hover by itself: only a jump does (Fingerdash in GD, probe play 2026-12-12, step
+    // 12700: a press in the air after an orb gave no hover, the fall went on). GDLM_ROBOT_LJ=old = the press re-arms it
+    const spOn = s.grounded;
+    if (inp.press && s.spT === s.tick) { inp = { ...inp, press: false }; s.hDead = true; }
+    if (inp.press) { s.ring = true; if (ENV.GDLM_ROBOT_LJ === "old") s.robotLet = false; }
+    s.buffered = !!inp.held;
+    let lbPrev = 0;   // GD: the button's level on the previous tick (m_jumpBuffered read again in the physics)
+    if (LB_GD) { lbPrev = s.lb || 0; s.lb = m === "cube" && inp.held ? 1 : 0; }
+    else if (LANDBUF) { if (m !== "cube") s.lb = 0; else if (inp.press && !s.grounded) s.lb = s.vy * s.grav <= 0 ? LANDBUF : LANDRISE; else if (s.lb > 0 && s.lb !== Infinity) s.lb--; }
+    // MEASURED 2026-11-26 (the user's Deadlocked attempt, probe log, step 2669): the game takes a blue orb on the tick after
+    // the button came up (the straight box first reaches it then), so the orb flag outlives a release by RING_KEEP ticks
+    // (likely GD reading the release a tick late for orbs); GDLM_RING_KEEP=0 = the old rule
+    if (inp.press) s.ringKeep = RING_KEEP;
+    if (!inp.held && s.ring && s.ringKeep > 0) { s.ringKeep--; } else if (!inp.held) { s.ring = false; }
+    if (!inp.held) { s.robotLet = true; if (s.dashing) { s.dashing = false; s.vy = 0; } }
+    if (s.fhArm > 0) s.fhArm--;          // gameplay modifiers' counters (2866, 1813): GD counts them down every tick
+    if (s.najArm > 0) s.najArm--;
+    if (s.fPend && !FORCECAP) { s.vy += forceOf(s, s.mode); s.fPend = 0; }   // the force block (2069) touched last tick: GD spends the vector a tick later (GLUNGUS probe 2655)
+    if (s.dArm > 0) s.dArm--;            // the D block (1755: the wave touches blocks safely) and the H block (1859: head hits
+    if (s.hArm > 0) s.hArm--;            // safe in cube / robot / spider), armed the same way; UNCHECKED in the game
+    if (s.najHold && !inp.held) s.najHold = false;
+    if (s.najHold) { s.buffered = false; s.lb = 0; lbPrev = 0; }   // the dropped press: no jump off the ceiling until the button is let go
+    // ...and any other mode reads that dropped hold as let go: a ship that came in on it fell from its first tick (37188385 in GD, 2026-12-25,
+    // tick 2173: a cube held with "no auto jump" armed, ship portal; 0.103 down, the sim 0.086 up). GDLM_NAJFLY=0 = the ship still held
+    if (NAJFLY && s.najHold && m !== "cube" && inp.held) inp = { ...inp, press: false, held: false };
+    fireTriggers(w, s, ROOMS ? rawInp : inp);
+    // controls switched off this tick: the button is already up in it (113410989 in GD, 2026-12-25, tick 3137: a held ship fell from the tick
+    // the options trigger fired in; the sim flew one tick more). GDLM_CTLNOW=0 = from the next tick
+    if (CTLNOW && s.noCtl && !s.noCtlWas && inp.held) { inp = { ...inp, press: false, held: false }; s.buffered = false; s.lb = 0; lbPrev = 0; s.ring = false; }
+    // ...and controls that come back on: a button still down counts from that tick (the same play, tick 3230: the held ship was pulled up from
+    // the tick its options trigger fired in; the sim fell one tick more). GDLM_CTLBACK=0 = from the next tick
+    else if (CTLBACK && s.noCtlWas && !s.noCtl && rawInp.held && !s.hDead) { inp = { ...rawInp, press: true }; s.noCtlWas = false; s.ring = true; s.ringKeep = RING_KEEP; s.buffered = true; if (LB_GD) s.lb = m === "cube" ? 1 : 0; }
+    if ((s.hd || 0) !== (w.hd || 0)) w = frameWorld(w, s.hd || 0);   // a 2900 turned the gameplay
+    // GD collides with a moving object at the place it had on the frame's first tick (GLUNGUS run 8, 2026-12-17: the probe's
+    // watch logs each object's drawn and collision positions; the collision one moves only on ticks 1, 5, 9, ... and is
+    // held for the frame's other 3). Here s.tick = game tick - 1, the pose of game tick n is the pose at s.tick n.
+    // GDLM_DYNFRAME=1 = on (under test)
+    let objs = stepObjs(w, s, sp);
+    // STANDING ON A BLOCK A TRIGGER MOVES AWAY, the player goes with it: GD's ship stayed on Geometrical Dominator's
+    // sinking blocks at exactly their top + 15, vy 0 (main levels played in GD 2026-12-24, level 19 tick 5832 on, and
+    // GLUNGUS runs 9 / 10, 2026-12-17: a UFO on a sinking 467), where the sim's fell after it. GDLM_CARRY=0 = old
+    let carried = 0;
+    // ...also on the tick after a mode portal, which takes the "standing" away (Dreams 141079854, ticks 5945-5959: a cube on a block that sinks
+    // faster and faster turns into a ship, and the ship stays on it, vy 0). GDLM_CARRYMODE=0 = the new mode falls after it
+    if (CARRY && s.gI !== undefined && (s.grounded || (CARRYMODE && s.vy === 0 && newMode))) {
+      carried = goWith(s, objs, sp, h);
+    }
+    // a press activates an orb already being touched; orbs beat a ground jump
+    const px0 = s.x, py0 = s.y, rot0 = s.rot;
+    // the height a landing is judged from: a spider teleport (its own, or an orb's) starts from where it put the player, not
+    // from the floor it left. GDLM 120 picks 2-2-2-2-2 in GD (2026-12-21, tick 33369): the teleport passed a column its box
+    // overlapped by 7.6 and went on up into the spike; judged from the old floor, every block of the column caught the
+    // spider, down to the lowest. GDLM_SPIDERFROM=old = the old floor
+    let landY0 = py0;
+    // ...or one touched at the end of the tick before that: GD keeps the touched orbs in a list that
+    // carries over a tick (m_touchedRings). Real-game plans: lv9 gets 83 -> 343 blocks and lv15 229 -> 267
+    // with it, no level less far. (gdsolver's notes leave the carry-over out for a cube on foot after one
+    // custom-level case with a moving red orb; the official levels say otherwise.)
+    const pp = s.prev || [px0, py0, rot0];
+    let orbNow = false;
+    // a wave takes an orb only when it touches one as the button goes down, not on a held button. Crystal #4 (36301959) in GD
+    // 2026-12-25: a wave held from tick 9152 on flew through a pink dash orb (1751) from 9188 to 9205 and nothing happened, where the
+    // sim dashed at 9195. One case; no main level has an orb a wave meets. The hold itself is not spent: it still works as the next
+    // mode's press (Deadlocked 16433, wave -> spider; Geometrical Dominator 19322, -> UFO). GDLM_WAVEBUFFER=1 = the old rule
+    // a ship the same: Blissful Anguish (150410719) in GD, held from tick 3280 through a green dash orb from 3362 to 3399, and Golden Haze
+    // (151575889), held from 6040 through a black orb from 6049: nothing. No run shows a ship taking one. GDLM_SHIPBUFFER=1 = the old rule
+    const flyHold = !inp.press && ((!WAVEBUFFER && s.mode === "wave") || (!SHIPBUFFER && s.mode === "ship"));
+    // GD hands a press to the custom rings (the toggle orb, 1594) before all the others (PlayerObject::pushButton, 2.2081). With the
+    // level's kA40 off the press is spent there: Dash in GD (2026-12-24, tick 10001), a green dash orb inside a big toggle orb did
+    // nothing. With it on (every level made in 2.2) the other orb is taken on the same tick, on a held button after that tick's move
+    // (Cosmic Harmony (152755949, 2026-12-25, tick 1308, a blue orb on the same spot) and Dash's full clear in GD (1796071917941, a
+    // held button, the dash orb fired)). Three runs. GDLM_CUSTOMFIRST=0 = one orb a press, as listed; =1 = always spent
+    const takes = (b) => b.kind === "orb" && !spent(s, b) && (orbTouch(px0, py0, rot0, s, b) || orbTouch(pp[0], pp[1], pp[2], s, b));
+    if (s.ring && !flyHold) {
+      const c = CUSTOMFIRST && objs.find((o) => o.kind === "orb" && o.d.act === "toggle" && takes(o));
+      if (c) useOrb(w, s, c);
+      // a UFO's press goes on to the other orb with kA40 off as well (75191065 in GD, 2026-12-25, tick 3841: a red orb on the toggle orb's
+      // spot threw it at 11.648). MEASURED on that press and on 5083, and on a
+      // robot's (8119, a black orb on the spot). Dash's was a cube. GDLM_UFOTOGGLE=0 = spent
+      const b = c && (CUSTOMFIRST === 2 || !((w.base || w).ringsAll || (UFOTOGGLE && (s.mode === "ufo" || s.mode === "robot")))) ? null : objs.find(takes);
+      // a held button is not spent by it either, and an orb on the same spot takes it after this tick's move, in the collision loop below (Dash,
+      // tick 9966: the toggle orb and the dash orb inside it are reached together). GDLM_TOGGLEKEEP=0 = spent
+      if (c && !b && !inp.press && CUSTOMFIRST !== 2 && TOGGLEKEEP && !(TOGGLEROBOT && s.mode === "robot")) s.ring = true;
+      if (b) { orbFresh = !!inp.press; useOrb(w, s, b); orbNow = b.d.act !== "toggle"; if (b.d.act === "spider" && SPIDERFROM) landY0 = s.y; }
+    }
+    s.prev = [px0, py0, rot0];
+    // Upside-down coyote: walking off a ledge with gravity flipped, GD leaves its on-ground flag set
+    // until the fall speed passes 2g (its flipped "is falling" test is bugged), so a fresh press
+    // still jumps from mid-air (gdsolver measured it: presses 0-2 ticks after leaving jump, later
+    // ones do not). Upright, the flag clears at once.
+    // ...but not on the tick an orb took the press (GD: the ring wins; 2026-12-03, Acheron probe run step 776: an upside-down
+    // cube on a ceiling pressed on a pink orb went -8.05, the sim's coyote jump overrode the orb's -8.05 with -10.96)
+    const coyote = m === "cube" && !s.grounded && s.og && inp.press && !(ORB_WINS && orbNow);
+    let noGrav = false;
+    if (m === "cube" && !freshLand && (s.grounded || coyote) && (s.buffered || (LB_GD ? (LB_GRACE && lbPrev > 0) : s.lb > 0))) {
+      if (!LJ_OLD && landedLast && !inp.press) noGrav = true;
+      // a jump off a rising slope takes a quarter of the slope's launch on top: 0.741 / 0.400 at 1x (45 degrees / 2:1) and 0.921 at 2x
+      // (Hexagon Force in GD, 2026-12-24, tick 6345: 12.341) are the first tick's, the launch's 0.4 floor; it grows with the ride as the
+      // ball's does (below, measured). 0.5x: HALFJUMP. GDLM_SLOPEJUMPRIDE=0 = the first tick's at 1x and 0.5x only
+      // a mini cube gets the same share, not made smaller with its jump: Discolite in GD (2026-12-25, tick 3728, a 2:1 slope at 4x, first
+      // tick on it): 9.723 = 0.8 x 11.230 + 0.739. GDLM_MINISLOPEJUMP=0 = none for a mini cube
+      const sAdd = !(SLOPE_JUMP && s.onSlope && s.slopeRise > 0 && (MINI_SLOPE_JUMP || !s.mini)) ? 0
+        : SLOPE_JUMP_RIDE && (sp.name !== "0.5x" || HALFJUMP || (RIDE3 && s.mini)) ? 0.25 * launchOff(s.slopeRise, sp, s.slT || 0, m) : (SLOPE_JUMP_ADD[sp.name] || {})[s.slopeRise] || 0;
+      // ... and the jump ends the slope for good: no launch of its own the tick after the top (Hexagon Force in GD, 2026-12-24, tick 6384: a jump
+      // on the tick after the hold, vy 13.722 = 11.420 + 9.208 / 4; the sim threw it at 9.208). GDLM_JUMPEDGE=0 = the old throw
+      if (JUMPEDGE) s.slopeEdge = false;
+      s.pin = JUMPPIN && s.onSlope && s.slopeRise > 0 && sp.yStart * MF(s) + sAdd < sp.x * s.slopeRise / 0.9 ? 2 : 0;
+      s.lb = 0; s.vy = s.grav * (sp.yStart * MF(s) + sAdd); s.grounded = false; s.onSlope = false; s.ring = false; s.act = "jump"; }
+    else if (m === "robot" && s.grounded && s.ring) {
+      // half a cube jump; then while held it hovers (gravity cancelled) for 67 ticks at most, and a
+      // release ends the hover for good (gdsolver: GD adds back the gravity it subtracts, budget 1.5)
+      // off a rising slope it takes the slope's share like the cube's jump, not halved with the jump: Bonus #2 (27929950, tick 6400: 6.593) and
+      // Bonus #4 (28270854, tick 2240: 6.642) in GD, 2026-12-25. GDLM_ROBOTSLOPE=0 = none
+      const rAdd = ROBOTSLOPE && s.onSlope && s.slopeRise > 0 && !s.mini ? 0.25 * launchOff(s.slopeRise, sp, s.slT || 0, m) : 0;
+      if (rAdd && JUMPEDGE) s.slopeEdge = false;
+      s.vy = s.grav * (sp.yStart * 0.5 * MF(s) + rAdd); s.grounded = false; if (rAdd) s.onSlope = false; s.ring = false; s.act = "jump"; s.hover = 0; s.robotLet = false;
+      // the hover starts on the jump's own tick: no gravity on it (Fingerdash in GD, probe play 2026-12-12, steps 12356 (a held
+      // landing jump) and 12617 (a fresh press): vy 5.590 = half the jump, held by the hover; the sim had 5.396).
+      // GDLM_ROBOT_LJ=old = gravity on the jump tick
+      // a fresh press on the ground: 67 ticks, the jump's own counted (GDLM 120 picks 3-3-3-3-3, jump at tick 14305, 5.590
+      // through 14371); a button held through the landing: one more (v10, jump at 14261, 5.590 through 14328).
+      // GDLM_ROBOT68=0 = 67 for both
+      if (inp.held && ENV.GDLM_ROBOT_LJ !== "old") { noGrav = true; s.hover = inp.press || ENV.GDLM_ROBOT68 === "0" ? 1 : 0; }
+    // the ball's tap reads the held button, not the fresh-press flag: a hold that already made a cube jump, carried through a
+    // ball gate, flips the ball on its first landing (GDLM 121 GD run 2, 2026-12-22: press 672 on the cube, ball gate in the
+    // air, landed ~780, flipped, died; the sim had rolled on). The tap spends the hold (hDead). GDLM_BALLHOLD=0 = the old rule
+    // the upside-down coyote holds for the ball too (Clutterfunk in GD, probe play 2026-12-12, step 8507: a flipped ball rolled
+    // off a ceiling ledge and a press 3 ticks later still flipped it; an older run: 15 ticks later, at the 2g edge, so one tick
+    // of slack). GDLM_BALLCOYOTE=0 = only on the ground
+    } else if (m === "ball" && (s.grounded || (ENV.GDLM_BALLCOYOTE !== "0" && (s.og || s.ogLast === s.tick - 1) && !(ORB_WINS && orbNow))) && ((s.ring && (inp.held || BALLKEEP)) || (BALLHOLD && inp.held))) {
+      // the ring's one tick after a release (RING_KEEP, measured on orbs) is no tap, as for the spider and the UFO below: On The Run (76000416)
+      // and Xstep v2 (341613) in GD, 2026-12-25: a press in the air let go one tick before the ball lands, the ball rolled on both times
+      // (ticks 20105 and 16961) where the sim flipped it. GDLM_BALLKEEP=1 = the old tap
+      // tap: jump speed, flip gravity (which halves it), x 0.6 -> 3.354 at 1x towards the new floor
+      // from a rising slope the jump takes a quarter of the slope's launch on top, and the flip leaves the slope for good, no launch
+      // of its own after it (Hexagon Force in GD, log 1797080856014 tick 4369: a full 2:1 ride at 2x, vy 3.7056 = 0.3 x (11.420 +
+      // 0.25 x 3.729), up; the sim threw it back down at -3.729). GDLM_BALLSLOPETAP=old = the old rule
+      const slopeTap = m === "ball" && s.onSlope && s.slopeRise > 0 && !s.mini && K_BALLSLOPETAP;
+      s.vy = s.grav * (sp.yStart + (slopeTap ? 0.25 * launchOff(s.slopeRise, sp, s.slT || 0, m) : 0)) * MF(s);
+      if (slopeTap) s.slopeEdge = false;
+      flip(s); s.vy *= 0.6; s.ring = false; s.act = "tap"; if (HOLD_DEAD) s.hDead = true;
+      // a tap from a button held through the landing starts without gravity, as the cube's landing jump (GDLM 120 picks 2-2-2-2-2,
+      // both GD runs: press 31393, landed 31403, vy -3.354 on 31404 where the sim had -3.483). GDLM_BALLHELD=old = gravity on it
+      if (landedLast && !inp.press && K_BALLHELD) noGrav = true;
+    // a spider teleports on a landing only while the button is still down: the ring's one tick after a release (RING_KEEP,
+    // measured on orbs) does not count (GDLM 120 v7 in GD, 2026-12-21: press 15160, release 15162, landed 15163, no teleport,
+    // died; v6 landed a tick earlier, held, teleported). GDLM_SPIDERKEEP=1 = the old rule
+    } else if (m === "spider" && s.grounded && s.ring && (inp.held || ENV.GDLM_SPIDERKEEP === "1")) { teleport(w, s); if (SPIDERFROM) landY0 = s.y; if (SPIDERFLY && landedLast && !inp.press) noGrav = true; s.ring = false; s.act = "teleport"; if (HOLD_DEAD) s.hDead = true; }
+    // a UFO flaps only while the button is down, as the spider above: Hexagon Force in GD, attempt of 2026-12-25, a button pressed as a
+    // cube and let go on the tick the cube takes the UFO portal (11286) gives no flap on 11287. GDLM_UFOKEEP=1 = the old flap
+    else if (m === "ufo" && s.ring && (inp.held || inp.press || ENV.GDLM_UFOKEEP === "1")) {
+      const flap = s.mini ? 6.8 : C.UFO_FLAP;
+      // from a rising slope the flap takes a quarter of the slope's launch on top, as the cube's jump does, and the UFO's top speed of 8 caps it:
+      // 75191065 in GD (2026-12-25, tick 3361, a 2:1 slope): 8.000 where a plain flap gives 6.871. One case. GDLM_UFOSLOPEFLAP=0 = the plain flap
+      const add = UFOSLOPEFLAP && s.onSlope && s.slopeRise > 0 ? 0.25 * launchOff(s.slopeRise, sp, 24, "cube") : 0;
+      if (s.vy * s.grav < flap + add) s.vy = (flap + add) * s.grav;
+      if (add) { s.onSlope = false; s.slopeEdge = false; }
+      s.ring = false; s.grounded = false; s.act = "flap";
+    } else if (m === "swing" && s.ring) { s.swingPend = true; s.ring = false; }
+    if (m === "robot" && s.act !== "jump" && s.hover !== undefined && s.hover < C.ROBOT_HOVER && inp.held && !s.robotLet && !s.grounded) { s.hover++; noGrav = true; }
+
+    // a jump off a moving block starts from where the player stood: the block's own move of that tick is not added. Mechanical Showdown
+    // (27786218) in GD, 2026-12-25, a cube off a sinking block: 2.516 = 11.18 x 0.225 exactly, the sim 0.383 less; Sidestep (18025697)
+    // the same upside down under a rising one, three times. GDLM_CARRYJUMP=1 = the old sum
+    if (carried && !CARRYJUMP && s.act === "jump" && !s.grounded) s.y -= carried;
+    const wasSlope = s.onSlope, rideT = s.slT || 0;   // ticks ridden on slopes in a row (launchOff)
+    // time warp (id 1935, key 120 = the time scale): from the tick after the player's x passes one, a tick's x advance, y
+    // move and velocity change all shrink by its factor (one above 1 does nothing to them). gdsolver on Dash's pair at x 4535
+    // (0.2) and 4615 (back to 1): dx 1.950 -> 0.390, dvy 0.215 -> 0.043, each step on the 0.001 grid. PHYSICS.md "Time warp".
+    const tw = (w.base || w).warps ? warpAt(w, worldXY(s)[0], s) : 1, vy0 = s.vy;
+    if ((w.base || w).warps && (s.wseg ? s.wseg[s.wseg.length - 1][2] : 1) !== tw) {
+      const W = s.wseg || [[0, 0, 1]];
+      s.wseg = W.concat([[s.tick, W[W.length - 1][1] + (s.tick - W[W.length - 1][0]) * W[W.length - 1][2], tw]]);
+    }
+    const bugGrav = DUALFALL && s.dualBand && !(w.base || w).fixGrav ? -1 : s.grav;   // whose way up "falling" is judged by
+    if (FORCEFLY && s.fPend && m === "ship") s.boost = true; speedOf(w, s, inp, m, sp, bugGrav, noGrav); if (s.fPend) { if (!s.dashing) s.vy = q3(s.vy + forceOf(s, m)); s.fPend = 0; }   // a dash sets its own speed (Dash, ticks 2128-2141)
+    if (tw !== 1 && !s.dashing && m !== "wave") s.vy = q3(vy0 + (s.vy - vy0) * tw);
+    // GD keeps the position as a 32-bit float (CCPoint): x steps of 1.29825 land on 1.2982 / 1.2983 / 1.2984 in the probe mod's
+    // per-step log, and a double x drifts 0.01-0.02 from the game over a minute (enough to miss an orb's edge: Electroman's
+    // yellow orb at 2565 by 0.01, 2026-11-26). F32X=0 (GDLM_F32X=0) = the old double x
+    const xdir = s.dir || 1;
+    s.x = F32X ? Math.fround(s.x + xdir * sp.x * C.DT * tw) : s.x + xdir * sp.x * C.DT * tw;
+    if (s.d !== undefined) s.d += sp.x * C.DT * tw;   // a level that turns its gameplay: the distance travelled (progressX)
+    s.y += (m === "wave" && !s.dashing ? s.waveDy : s.vy * C.DTS) * tw;
+    // GD presses at the end of a tick, so a spider on the ground teleports before that tick's blocks are looked at, and what waits at the
+    // new spot (pads, orbs, portals) acts the tick after. The sim teleports in the step after, the same path from there on; only a
+    // block that kills on the tick between is spared in GD (ladder play 152430888, tick 10304, 2026-12-25). Plans keep the sim's way (the
+    // stricter one); a play recorded in GD is replayed GD's way: GD.run's option asGame. GDLM_SPIDERNOW=0 = off
+    if (TPROWS && landY0 !== py0 && w.ySec && yCell(landY0) !== yCell(py0)) objs = stepObjs(w, s, sp);
+    if (inp.spNow && m === "spider" && spOn && !s.dead && !orbHere(s, objs)) { s.y = py0; teleport(w, s); landY0 = s.y; s.act = "teleport"; s.spT = s.tick + 1; if (HOLD_DEAD) s.hDead = true; }
+    const tpNow = SPIDERFLY && s.spT > s.tick && s.act === "teleport" && !s.dead, tpGrav = s.grav;
+    // the tick after a spider's teleport (its first at the new spot)
+    const tpNext = SPIDERFLY && m === "spider" && !tpNow && (s.spT === s.tick || s.act === "teleport");
+    const yMoved = s.y, vyMoved = s.vy; movedY = s.y;   // before any landing puts them back (a gravity portal on the ground, below)
+    // GD's on-ground flag after leaving a surface without a jump (see "coyote" above)
+    // ...but only where GD's flipped "is falling" test is still bugged: with "Fix Gravity Bug" on (kA32,1, every level we
+    // write) it is mirrored, so an upside-down cube that walks off a ledge is falling at once and a press there does NOT
+    // jump (GDLM 120 random tower in GD, probe play 2026-12-20, tick 11515: a flipped cube walked off a ledge at x 48481,
+    // a press 2 ticks later did nothing in the game, the sim's coyote jumped; the rest of the run matched frame by frame).
+    // The ball's Clutterfunk case is a main level (bug on). GDLM_COYOTE_FIX=0 = the coyote in every level.
+    if (s.grounded) s.og = bugGrav === -1 && s.act !== "jump" && !((w.base || w).fixGrav && K_COYOTE_FIX);
+    else if (s.og && -s.vy * s.grav > 2 * sp.g) { s.og = false; s.ogLast = s.tick; }
+    // ...and the cube too (Clutterfunk in GD, probe play 2026-12-12, step 20260: an upside-down mini cube carried away from its
+    // ceiling, then falling back, did not jump on a press 16 ticks later; the sim's coyote did). GDLM_COYOTE_AWAY=old = ball only
+    else if (s.og && (m === "ball" || K_COYOTE_AWAY) && -s.vy * s.grav < 0) s.og = false;   // a ball moving away from its surface (launched, not rolled off: Blast Processing's probe run 2026-12-12, step 10012, an orb took that press in GD)
+    if (s.act || (m !== "cube" && !(m === "ball" && ENV.GDLM_BALLCOYOTE !== "0"))) s.og = false;
+    s.grounded = false; s.onSlope = false; s.gI = undefined;
+    if (s.udS) udCarry(s, m);   // past the slope's end: carried on first, then the blocks
+    // a wave that slid along a block last tick (see the wave branch below)
+    const slid = m === "wave" && s.waveOn; s.waveOn = false;
+
+    const grew = s.grew && K_GROW_STOP; s.grew = false;
+    if (BAND[m] || s.dualBand) {
+      bandEdges(w, s, h, m, grew);
+    } else if (s.tpOut && s.tpAt < s.tick - 1) s.tpOut = false;
+    // the ground
+    // an upside-down cube that hits the ground hard dies; a soft touch does not. MEASURED 2026-11-26: the auto lab's v11
+    // probe log, tick 1057, a flipped mini cube at vy -13.6 dies on the ground (no object); GDLM 67's videos: ~-6 dies, ~-1.7
+    // lives (PHYSICS.md "Upside-down cube and the ground"). The cut, 4, is a guess inside that band.
+    // The robot too (2026-11-26, auto lab v12 probe log, tick 4742: a flipped robot at vy -7.27 dies touching the ground, no
+    // object; the sim had it land).
+    // And a flipped player sunk more than 0.7 into the ground dies whatever its speed: auto beat 2's probe log, tick 7213, a
+    // flipped spider sitting on the ground takes a robot portal, the robot's taller box sinks 1.07 in (moving away at +0.84)
+    // and the game kills it (GDLM 67's soft touch, ~0.4 deep, lived). GDLM_FLIP_DEPTH=old = speed only.
+    // GDLM_FLIP_GROUND=old = it never dies there
+    else if (s.y - h <= 0) ground(s, m, h, objs, sp, wasSlope);
+
+    // the block(s) landed on this step, applied after the block loop (feet / jumpSnap / applySnap / waveHeadOn / secOf were
+    // closures made on every tick; as plain functions step() allocates no context: PERF.md "process.env in the tick")
+    const landedOn = [];
+    // a wave meeting a slope face: it slides when it comes in at a glancing angle (45 degrees onto
+    // flat ground or a block top: seen) and dies head-on (down into a rising 45-degree slope, 90
+    // degrees: the user's GDLM 44 zigzag, 2026-11-23_03-11-47.mkv ~25 s). The cut between 45 and 90
+    // is not measured: 67.5. surf = the face's dy/dx; ceil = the face is above the wave.
+    // a wave flying head-on into a slope dies once its whole box (half WAVE_HALF) touches the face (Deadlocked in GD, probe play
+    // 2026-12-12, step 3590: dead with its centre 8 above a rising 45-degree face, alive at 11.9). FLOOR slopes only: under a ceiling
+    // V the 1.5 kill box stays (Blast Processing's plan grazes a V's tip in GD; GDLM 89's wave climbs into one). GDLM_WAVESLOPE=old = 1.5 everywhere
+    const WSK = ENV.GDLM_WAVESLOPE === "old" ? C.WAVE_KILL : C.WAVE_HALF * (s.mini ? 0.6 : 1);
+    // where the wave's move put it, before a block's top sets it back up: a falling slope that carries on from that top takes the
+    // wave down from the tick its foot point is on it, though its box still touches the block (full Hellgate in GD, 2026-12-23)
+    const waveY = m === "wave" && WAVERIDE && s.vy < 0 ? s.y : null; let waveTop = null;
+    let waveAlong = null;   // a wave flying down along a falling slope: its own speed, given back after the blocks (WAVEPARALLEL)
+    let lifted = false;     // a moved block put a rising cube or robot on its top this tick (CUBERISE)
+    let tipNow = false;     // a ship held on a floor peak's tip this tick (SHIPTIP)
+    let rodeCeil = false;   // the ship slid a ceiling slope this tick (GD's rule, below)
+    const K = objs.byKind, tp = K ? K.tp : objs, body = K ? K.body : objs, rest = K ? K.rest : objs;   // a list with moved objects in it is not sorted: every loop below asks the kind itself
+    if (TP_FIRST) for (const b of tp) if (b.kind === "teleport" && !spent(s, b)) teleportsOf(w, s, b);
+    // GDLM_ROOMS: a wave touching a D block (1755) this tick is safe against the blocks of this tick too (GLUNGUS's hockey
+    // goalie, a mini wave between D-tiled rows, rides them from its first tick in GD); the arm used to come a tick late
+    if (ROOMS && m === "wave") for (const b of objs) if (b.kind === "modifier" && b.d.mod === "waveSafe" && touching(s, b)) { s.dArm = 2; break; }
+    if (HARMNOW && (m === "cube" || m === "robot" || m === "spider") && !(s.hArm > 0)) for (const b of objs) if (b.kind === "modifier" && b.d.mod === "headSafe" && touching(s, b)) { s.hArm = 1; break; }
+    const thr0 = s.thr; let thrU, thrD;   // read by the gravity he ends the tick with: a pad that turns him comes before the blocks in GD
+    for (const b of body) {
+      if (BLOCKTHROW && b.kind === "solid" && b.dyn && b.ty && !(m === "wave" && !(s.dArm > 0)) && touching(s, b)) { const v = blockRise(w, s, b) * 4; if (v > 1e-4) thrU = v; else if (v < -1e-4) thrD = v; }
+      if (b.kind === "solid" && m === "wave") {
+        // the wave dies only when its tiny kill box enters a block; it slides along faces
+        const i = C.WAVE_KILL;
+        // a D block armed (1755: "the wave can touch blocks safely", GD Creator School): a wave that crossed a flat face this tick
+        // -- a mini wave at 2x moves ~3.5 a tick, so its kill box can be inside the face before the touch below sees it -- is set
+        // on the face, not killed (RainbowRoad v18, 2026-12-14: a mini wave held into its D-tiled roof died at the roof).
+        // UNCHECKED in GD; GDLM_WAVE_DCROSS=old = the kill as before
+        if (!b.oneway && s.dArm > 0 && ENV.GDLM_WAVE_DCROSS !== "old" && ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) {
+          // (this tick's speed; how far past the face one tick can carry it. A D block does not save a wave that meets a block's SIDE:
+          // the full Hellgate's fourth GD play, 2026-12-23, tick 29511: a D-tiled block's front met 5.8 under its top, dead 2.0 before
+          // the face, where the old margin of |vy| + 4 lifted it 10.8 onto the top. GDLM_WAVE_DSIDE=old = that)
+          const v = s.vy || vy0, dy = ENV.GDLM_WAVE_DSIDE === "old" ? Math.abs(v) + 4 : Math.abs(v) * C.DTS + 1 + (WAVELIFT && b.dyn && b.ty ? Math.abs(blockRise(w, s, b)) : 0);   // a block a trigger moves may have come that much further
+          if (v > 0 && s.y - b.y0 < dy) { s.y = b.y0 - h; s.vy = 0; continue; }
+          if (v < 0 && b.y1 - s.y < dy) { s.y = b.y1 + h; s.vy = 0; s.waveOn = true; continue; } }
+        if (!b.oneway && s.dArm > 0 && ENV.GDLM_WAVE_DSIDE !== "old" && s.x < b.x0 && s.x + C.WAVE_FACE_KILL > b.x0 && s.y < b.y1 - i && s.y > b.y0 + i) { s.dead = true; s.why = "block side"; s.killer = b.o; continue; }
+        if (!b.oneway && ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) { s.dead = true; s.why = "block"; s.killer = b.o; continue; }
+        if (!touching(s, b)) continue;
+        // sliding off a block's end kills: once the wave's centre is past the face it slid on, its
+        // box still on the corner is a hit, not a landing (the user's GDLM 44 runs, 2026-11-23: two of
+        // two deaths exactly as the centre passed the block's top-right corner; PHYSICS.md "Wave")
+        // (a seam to the next block of the same face is not an end)
+        if (slid && !(s.dArm > 0) && !b.oneway && (s.x > b.x1 || s.x < b.x0) && !faceGoesOn(objs, b, s.x)) {
+          s.dead = true; s.why = "block edge"; s.killer = b.o; continue;
+        }
+        // GD does NOT slide the wave on a block face (probe logs, live scenery lab, 2026-11-28: 3 of 3 attempts flew into
+        // a block row's top / underside at 45 degrees with no snap and died with the centre 2.0-2.5 from the face, alive at
+        // 3.3-3.8): without a D block armed, a wave whose centre comes within WAVE_FACE_KILL of a flat face dies there.
+        // Only the band's floor / roof hold it (above). GDLM_WAVE_SLIDE=old = the old slide. PHYSICS.md "Wave".
+        if (!WAVE_SLIDE_OLD && !(s.dArm > 0) && !b.oneway) {
+          const k = C.WAVE_FACE_KILL;
+          if (ov(s.x - k, s.x + k, s.y - k, s.y + k, b)) { s.dead = true; s.why = "block face"; s.killer = b.o; }
+          continue;
+        }
+        if (waveTop !== null && Math.abs(b.y1 - waveTop) < 0.5 && s.x > b.x0) continue;   // already on the falling slope after it
+        if (s.vy <= 0 && s.y >= b.y1) { s.y = b.y1 + h; s.vy = 0; s.grounded = s.grav === 1; s.waveOn = true; }
+        else if (s.vy >= 0 && s.y <= b.y0) { s.y = b.y0 - h; s.vy = 0; s.grounded = s.grav === -1; s.waveOn = true; }
+      } else if (b.kind === "solid" && FLY[m]) {
+        if (!touching(s, b)) continue;
+        if (s.cslXe !== undefined && m === "ship" && Math.abs(b.y0 - s.cslY0) < 0.5 && (s.cslXe >= 0 ? Math.abs(b.x0 - s.cslXe) < 0.5 : Math.abs(b.x1 + s.cslXe) < 0.5)) continue;
+        // ... and so for a ship going up a floor slope to the block that carries on from its high end (Geometrical Dominator in GD, tick 6114)
+        if (wasSlope && climbsPast(m, s, b, objs)) continue;
+        if (s.vy <= 0 && s.y - h >= b.y1 - C.FLY_SNAP) { if (thinPost(b, body)) continue; s.y = b.y1 + h; s.vy = 0; s.grounded = s.grav === 1; if (s.grounded) standOn(s, b); continue; }
+        if (s.vy >= 0 && s.y + h <= b.y0 + C.FLY_SNAP) { s.y = b.y0 - h; s.vy = 0; s.grounded = s.grav === -1; if (s.grounded) standOn(s, b); continue; }
+        // a flyer going UP into a block's side with its feet just under the top is set on the top and flies on at its speed (the same run,
+        // tick 18160: a mini UFO rising at 1.784 meets a platform 1.9 over its feet: up on it, still 1.784). Moved blocks only: still ones do not (Clubstep 15770, ToE 14224, Dominator 6114). GDLM_RISESNAP=0 = no lift
+        if (RISESNAP && b.dyn && b.ty && m !== "wave" && !b.oneway && s.vy * s.grav > 0 && (s.grav === 1 ? s.y - h >= b.y1 - C.FLY_SNAP : s.y + h <= b.y0 + C.FLY_SNAP) && (!RISEUP || blockRise(w, s, b) * s.grav > (SINKSNAP ? -0.11 : -0.2))) {
+          s.y = s.grav === 1 ? b.y1 + h : b.y0 - h; continue; }
+        // a ceiling coming down on a flyer that already falls away from it pushes it down and sends it off at 1 at least (Fingerdash in
+        // GD, probe play 2026-12-24, tick 18067: a mini UFO's head on a platform sinking 0.1 a tick, set 9 under it, vy -0.1 -> -1.000).
+        // Only blocks a trigger moved (a still one leaves the player alone: Polargeist, tick 9000). MEASURED for the UFO; ship and swing by the same rule. GDLM_CEILPUSH=0 = it falls on by itself
+        if (CEILPUSH && b.dyn && b.ty && m !== "wave" && !b.oneway && s.vy * s.grav < 0 && (s.grav === 1 ? s.y + h <= b.y0 + C.FLY_SNAP && s.y < b.y0 : s.y - h >= b.y1 - C.FLY_SNAP && s.y > b.y1)) {
+          s.y = s.grav === 1 ? b.y0 - h : b.y1 + h; s.vy = s.grav * Math.min(s.vy * s.grav, -1); continue; }
+        const i = C.INNER / 2;
+        // a flipped UFO whose kill box meets a block with its centre within half that box of the block's top is set on
+        // the top, not killed: the auto lab's v10 probe log, tick 807, a flipped mini UFO 2.2 under a block's top going
+        // into its side is lifted 11.3 onto it (vy 0) and lives. ONE sample (which modes, sizes and faces is open).
+        // GDLM_FLY_LIFT=old = it dies.
+        if (m === "ufo" && s.grav === -1 && ENV.GDLM_FLY_LIFT !== "old" && !b.oneway && s.y < b.y1 && s.y >= b.y1 - i &&
+            ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) { s.y = b.y1 + h; s.vy = 0; s.grounded = false; continue; }
+        if (!b.oneway && ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) { s.dead = true; s.why = "block"; s.killer = b.o; }
+      } else if (b.kind === "solid") {
+        if (!touching(s, b)) continue;
+        // riding a ceiling slope upside down, the block that carries on from its low end does not catch the cube (as the ship)
+        // the ball by the same rule (Hexagon Force's dual balls, block 662: the upper one lost its slope to a thin block at the low end and
+        // left with half the launch its twin gets on the same piece below). GDLM_BALLCARRY=0 = the block catches the ball
+        if (s.cslXe !== undefined && (m === "cube" || (m === "spider" && SPSLOPE) || (m === "ball" && BALLCARRY)) && s.grav === -1 && Math.abs(b.y0 - s.cslY0) < 0.5 && (s.cslXe >= 0 ? Math.abs(b.x0 - s.cslXe) < 0.5 : Math.abs(b.x1 + s.cslXe) < 0.5)) continue;
+        // ... nor does a block hidden behind that slope's own face, up to its low end (Blast Processing in GD, attempt 1798148175345,
+        // 2026-12-24, tick 18565: an upside-down mini ball sliding down a 45-degree ceiling slope passes a 1.5 wide plank set in the
+        // slope's last units and slides on; the sim put it 7.5 lower under the plank and flat). GDLM_BEHINDSLOPE=0 = the old catch.
+        // An upside-down robot too (25886024, 13395: a plank at 19738.5 behind the slope that ends at 19740)
+        if (slopeCovers(objs, b, s, m, h)) continue;
+        const toward = s.vy * s.grav <= 0;
+        // a cube that falls through the line of a falling slope which starts at this block's end lands on the slope, not on the block's last
+        // bit beside it, and slides down past it (Hexagon Force in GD, 2026-12-25, tick 5890: 10.9 down, a thin line ending 7.7 behind the
+        // cube's middle; the sim held it on the line, then let it fall after the slope). GDLM_FALLSLOPE=0 = the block first
+        if (FALLSLOPE && m === "cube" && s.grav === 1 && toward && !s.mini && s.x > b.x1) {
+          const q = objs.find(o => o.kind === "slope" && !o.ceil && o.up < 0 && Math.abs(o.x0 - b.x1) < 0.5 && Math.abs(o.y1 - b.y1) < 0.5 && s.x - h * Math.tan(Math.atan(o.rise) / 2) > o.x0);
+          const line = q && slopeTop(q, s.x, undefined, h);
+          if (q && line !== null && ((!wasSlope && vyMoved < -1 && yMoved - h < line + 0.1) || (wasSlope && s.slopeI === q.i && yMoved - h < b.y1 - 1))) { s.y = Math.min(s.y, line + h - 1e-6); continue; }   // 0.015 over the line there: still set on it; a cube that walks here (one tick of gravity) stays on the block
+        }
+        if (s.grav === 1 && toward && (LAND ? Math.max(landY0 - h, feetOf(s, h)) >= b.y1 - LAND : feetOf(s, h) >= b.y1 - C.SNAP)) { s.y = b.y1 + h; s.vy = 0; s.grounded = true; standOn(s, b); if (SNAP_ON && m === "cube") landedOn.push(b); continue; }
+        if (s.grav === -1 && toward && (LAND ? Math.min(landY0 + h, feetOf(s, h)) <= b.y0 + LAND : feetOf(s, h) <= b.y0 + C.SNAP)) { s.y = b.y0 - h; s.vy = 0; s.grounded = true; standOn(s, b); if (SNAP_ON && m === "cube") landedOn.push(b); continue; }
+        // a head reaching a solid with "flip on head hit" (2866) armed: gravity flips and the player stands on that
+        // ceiling (PlayerObject::didHitHead; gdsolver on Dash t=2,748-2,749: y face - half, on the ground at once);
+        // with "no auto jump" (1813) armed too the held button is dropped until it is let go
+        if (s.fhArm > 0 && !b.oneway && s.vy * s.grav > 0 && (s.grav === 1 ? s.y < b.y0 && s.y + h >= b.y0 : s.y > b.y1 && s.y - h <= b.y1)) {
+          s.y = s.grav === 1 ? b.y0 - h : b.y1 + h; s.grav = -s.grav; s.vy = 0; s.grounded = true; s.onSlope = false;
+          s.lflip = true; s.act = "head flip"; s.rot = Math.round(s.rot / 90) * 90;
+          if (s.najArm > 0) { s.najHold = true; s.lb = 0; s.ring = false; }
+          continue;
+        }
+        // a ball going up into a block's underside bumps its head: set 9 under the face, vy 0, then falls back (Clutterfunk in GD,
+        // probe play 2026-12-12, step 11028: y 51.000 under a block at 60, the tick the sim's centre passed 51: a mini ball, half 9;
+        // the full-size ball stops 15 under, the full Hellgate 2026-12-23, ticks 14474 and 15738). GDLM_BALLHEAD=9 = 9 for both
+        // GDLM_BALLHEAD=old = no bump (as the cube)
+        // only a head less than the feet's 10 in: a ball that comes in from the block's side, 13.8 deep, is left alone and dies when its
+        // middle gets there (community level 39853981 in GD, 2026-12-25, ticks 5348 and 5355). GDLM_BALLSIDE=0 = lifted at any depth
+        const bh = ENV.GDLM_BALLHEAD === "9" ? 9 : h, deep = s.grav === 1 ? s.y + h - b.y0 : b.y1 - (s.y - h);
+        if (m === "ball" && ENV.GDLM_BALLHEAD !== "old" && !b.oneway && s.vy * s.grav > 0 && (deep <= 10 * h / 15 + 1e-6 || ENV.GDLM_BALLSIDE === "0") &&
+            (s.grav === 1 ? s.y < b.y0 && s.y + bh > b.y0 : s.y > b.y1 && s.y - bh < b.y1)) { s.y = s.grav === 1 ? b.y0 - bh : b.y1 + bh; s.vy = 0; continue; }
+        // an H block armed (1859, GD Creator School: "touch the underside of blocks in the Cube/Robot/Spider gamemodes"): a
+        // head whose kill box reaches a block from the head side bumps it (set under it, speed toward it dropped) instead of
+        // dying; with HHEAD (above) where the BOX meets the underside, as GD does
+        if (CUBERISE && b.dyn && liftable(m) && !b.oneway && s.vy * s.grav > 0 && risesUnder(w, s, b, s.grav === 1 ? b.y1 - (s.y - h) : s.y + h - b.y0)) {
+          s.y = s.grav === 1 ? b.y1 + h : b.y0 - h; lifted = true; if (LIFTJUMP && m === "cube" && s.buffered && s.vy * s.grav < 4) s.grounded = true; continue; }
+        const i = C.INNER / 2 * (MINIINNER && s.mini ? 0.6 : 1);
+        if (s.hArm > 0 && !b.oneway && (m === "cube" || m === "robot" || m === "spider") && (s.grav === 1 ? s.y < b.y0 : s.y > b.y1) &&
+            (ov(s.x - i, s.x + i, s.y - i, s.y + i, b) || (HHEAD && s.vy * s.grav > 0 && (s.grav === 1 ? s.y + h > b.y0 : s.y - h < b.y1)))) { headStop(s, b, h); continue; }
+        if (!b.oneway && ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) { s.dead = true; s.why = "block"; s.killer = b.o; continue; }
+        // outer box overlapping a block's head side does nothing for the cube (no head bump):
+        // the user's red-orb dive grazes a ledge corner and carries on (recording, 109.8 s)
+      } else if (b.kind === "slope" && b.ceil) {
+        // a ceiling slope (UNCHECKED against the game): flying modes and an upside-down player slide
+        // along its underside; an upright cube only dies in it (no head bump)
+        // (a spider that rides one up reaches for the next tile a tick before its box is in it, CEILSTICK below)
+        if (UDBALLTIP && m === "ball" && udBallTip(s, b, objs, h, yMoved, wasSlope, sp)) { rodeCeil = true; continue; }
+        if (!touching(s, b) && !nearClimb(s, b, m, h)) continue;
+        if (overFlat(s, b, m, h, py0)) continue;
+        const shipGd = (m === "ship" || (UFOCEIL && m === "ufo")) && s.grav === 1 && !CEIL_OLD && !s.mini;
+        // an upside-down cube under a ceiling slope sits where GD's collidedWithSlopeInternal puts it, its centre
+        // h / cos(angle) under the line at its own x (the foot rule, as on a floor slope): Fingerdash in GD (probe log
+        // 1797123151881, 19657) lands 21.2 under a 45-degree ceiling slope's line where the corner rule caught it 4.9 lower.
+        // GDLM_UDSLOPE=0 = the corner rule
+        const udGd = m === "cube" && s.grav === -1 && (!s.mini || (TIP2 && (!rideT || (RIDE3 && s.slMini)))) && ENV.GDLM_UDSLOPE !== "0";
+        // an upside-down SPIDER rides it by the same rule with its own half (13.5): GDLM 120 v9 probe run 1797888907532, ticks
+        // 39342-39349: teleported onto a flipped 45-degree slope 10 before its low end it sits level with vy 0 until its foot
+        // point passes that end, is held there a tick, then launched at vy -2.962; the corner rule threw it off 3 ticks sooner at
+        // -5.77. Landing with the centre already past the low end is no slope ride (v8's run: it stays level, CEILSEAM below).
+        // GDLM_SPSLOPE=0 = the corner rule
+        // the upside-down robot too, as on floor slopes: a 2:1 one flush after a flat ceiling pushed it down only once its foot point was past the
+        // corner, 11.7 later than its box's corner (28794068 in GD, 2026-12-25, tick 6488). GDLM_UDROBOT=0 = the corner rule
+        const spGd = SPSLOPE && !SLOPE_OLD && (m === "spider" || (UDROBOT && m === "robot")) && s.grav === -1 && !s.mini && (s.cslEdge === b.i || !(b.down > 0 ? s.x > b.x1 : s.x < b.x0));
+        // an upright cube RISING into it with its head dies the tick its centre comes within h / cos(angle) of the line, GD's own
+        // slope distance (the full Hellgate in GD, probe 2026-12-23, attempt 1798017341914: a pad threw the cube at a 45-degree
+        // ceiling slope, 23.9 under the line on tick 6412, 19.7 on 6413 = dead, limit 21.2; the sim pushed it down and went
+        // on). The robot by the same rule, UNMEASURED; the ball's push (below) was measured falling. The spider by it with its own half
+        // (13.5: limit 19.1): the full Hellgate in GD, attempt 1798033190590, thrown by a pink pad through its portal, 20.2 under the
+        // line on its last tick alive, 17.6 on tick 9672 = dead; the sim bumped it down and went on. GDLM_CEILHEAD=0 = the old push
+        if (CEILHEAD && (m === "cube" || m === "robot" || m === "spider") && s.grav === 1 && s.vy > 0 && !(HSLOPE && s.hArm > 0)) {
+          const k = h * Math.tan(Math.atan(b.rise) / 2), px = b.down > 0 ? s.x + k : s.x - k, lim = px > b.x0 && px < b.x1 ? slopeBottom(b, s.x, undefined, true, h) : null;
+          if (lim !== null && s.y + h > lim) { s.dead = true; s.why = "slope"; s.killer = b.o; continue; }
+        }
+        // a MINI one rides it by its own half (Theory of Everything 2 in GD, 2026-12-24, ticks 3006-3012: a mini upside-down ship met a
+        // 45-degree ceiling slope 9 / cos(45) under its line, slid down it with vy 0, was held a tick at the low end and thrown off at
+        // -2.762; the sim stopped it at the low end's level and threw it down at slope speed). GDLM_MINICEIL=0 = the old rule
+        // the UFO too: ToE2 (3813-3815) had it still free 5.1 under that line where the corner rule had caught it (SPIKE SLOPES above)
+        const udRide = UDRIDE && !CEIL_OLD && (m === "ball" || m === "ship" || (UFOCEIL && m === "ufo") || (SWINGRIDE && m === "swing")) && s.grav === -1 && (!s.mini || MINICEIL);
+        if (spikeSlope(s, b, h)) { s.dead = true; s.why = "spike slope"; s.killer = b.o; continue; }
+        // an upright ball falling beside a ceiling slope that falls ahead of it is pushed down along it, 15 / cos(angle) under the line and level with
+        // the low end once its point is past that, and keeps its own vy (114044570 in GD, 2026-12-25, ticks 4429-4432, a 2:1 slope; mini
+        // and a ball going up unmeasured). GDLM_BALLDOWN=0 = the box's corner decides, and only once the inner box is in
+        // the same for a robot turned upright under the slope it was riding, but it sets off at -2 at least, as the ship let go does (ROBOTDOWN)
+        const ballDown = s.grav === 1 && !s.mini && b.down > 0 && (((m === "ball" ? BALLDOWN : CUBEDOWN && m === "cube") && s.vy < 0) || (ROBOTDOWN && m === "robot" && s.vy <= 0));
+        const bot = slopeBottom(b, s.x, undefined, shipGd || udGd || spGd || udRide || ballDown, spGd || s.mini ? h : undefined);
+        // an upside-down cube falling away in front of a ceiling slope's tip (its box over the tip, its middle not yet at the slope but
+        // already under the slope's top): GD puts it 15 / cos(angle) under the slope's line drawn on past the tip and keeps its speed
+        // (Fingerdash in GD, probe play 2026-12-25, tick 19637: 7.156 down in one tick, vy -9.884 kept, not yet on tick 19636 with the
+        // middle 0.6 over the top). MEASURED on that one fall; other modes left alone. GDLM_TIPPUSH=0 = it falls past the tip
+        if (TIPPUSH && udGd && !s.mini && b.down > 0 && bot === null && s.vy < -5 && s.x + h > b.x0 && s.y < b.y1 && s.y + h > b.y0) {
+          const line = b.y1 - (s.x - b.x0) * b.rise - h * Math.hypot(1, b.rise);
+          if (s.y > line) s.y = line;
+          continue;
+        }
+        // an upside-down cube that flew over the slope's line, drawn on before its high end, is on the slope for GD even when a flat block
+        // ahead of the slope holds it lower in the same tick: a jump on the next tick takes the slope's quarter (Hexagon Force in GD,
+        // 2026-12-25, P2 tick 7742: 11.917 = 11.420 + 0.497 off a flat block 6 before a 2:1 slope; tick 6030, 2 short of the line: 11.420).
+        // GDLM_SLOPETOUCH=0 = no bonus
+        if (SLOPETOUCH && bot === null && udGd && !s.mini && b.down > 0 && s.grounded && !wasSlope && !s.onSlope && s.x + h > b.x0 && s.y + h > b.y0) {
+          const px = s.x + h * Math.tan(Math.atan(b.rise) / 2);
+          if (yMoved + h > b.y1 + (b.x0 - px) * b.rise) { s.onSlope = true; s.slopeRise = b.rise; }
+        }
+        if (bot === null && nextSteeper(s, b, h, udGd, wasSlope)) continue;
+        if (ballDown) { if (bot !== null && s.y + h > bot) { s.y = bot - h; if (m === "robot" && s.vy > -2) s.vy = -2; } continue; }
+        if (bot === null) continue;
+        if (m === "wave" && s.vy > 0 && !(s.dArm > 0)) {   // a D block armed: it slides the slope instead
+          const d = slopeBottom(b, s.x + 1, 0), d0 = slopeBottom(b, s.x, 0);
+          if (d !== null && d0 !== null && waveHeadOn(s, d - d0, true)) {
+            // head-on: no sliding; it dies once its kill box is in (grazing a V's tip is survived:
+            // Blast Processing's plan, block 166)
+            // the whole-box rule under a ceiling slope too (Hellgate 1:34 v16 in GD, probe 2026-12-20: the wave rising into a 45-degree
+            // ceiling slope died on step 7478, the whole box's tick; the 1.5 kill box gave 7481). GDLM_WAVECEIL=1.5 = the old box
+            const CK = ENV.GDLM_WAVECEIL ? +ENV.GDLM_WAVECEIL : WSK, ki = slopeBottom(b, s.x, CK);
+            if (ki !== null && s.y + CK > ki) { s.dead = true; s.why = "slope"; s.killer = b.o; }
+            continue;
+          }
+        }
+        // a wave turning DOWN under a ceiling slope is not pulled onto it (Hellgate 1:34 v16 in GD, probe 2026-12-20, tick 7082: the
+        // release under a 45-degree ceiling slope, GD drops 1.30 like any turn; the sim snapped it 8.27 down to the line - h, so
+        // the route ran 6.98 lower from there and cleared a corner GD died at, 31.2 s). GDLM_WAVECEILSNAP=1 = the old snap
+        // and a wave flying alongside one is not held under it either (tick 7226 there: held flat 3 ticks under a rising ceiling
+        // slope it passes in GD): an unarmed wave only dies on a ceiling slope (head-on above, or its inner box in it below)
+        const slopeV = -sp.x * b.rise * b.down / 0.9;
+        // ... and upside down too (Hellgate 1:34 v19 / v20 in GD, probe 2026-12-20, tick 6949: an upside-down wave rising beside a
+        // 45-degree ceiling slope flew on past it 14.5 under its line; the sim caught it and slid it up at slope speed, 5.56
+        // lower, and the route then cleared a roof GD died on at 29.3 s). GDLM_WAVECEILFLIP=1 = the old ride when upside down
+        const unarmedWave = m === "wave" && !(s.dArm > 0) && ENV.GDLM_WAVECEILSNAP !== "1";
+        const rides = (FLY[m] && !unarmedWave) || (s.grav === -1 && !(unarmedWave && ENV.GDLM_WAVECEILFLIP !== "1"));
+        if (s.pin && m === "cube" && s.grav === -1 && b.down > 0 && s.y + h > bot && s.y + h <= bot + C.SNAP + 2) { s.y = bot - h; s.pin = 2; continue; }
+        if (shipGd || udGd || spGd || udRide) {
+          // GD's ship under a ceiling slope (MEASURED 2026-11-26, the user's Hexagon Force probe log, steps 3010-3079): it
+          // slides 15 / cos(angle) under the line with vy 0, is held level with the low end the tick its point passes it,
+          // and the tick after is launched down (vy -3.729 off a 2:1 slope at 2x; other slopes and speeds scaled like the
+          // floor launch, UNMEASURED); the block that carries on from the low end does not push it down meanwhile
+          const kk = (spGd || s.mini ? h : 15) * Math.tan(Math.atan(b.rise) / 2), edge = b.down > 0 ? s.x + kk > b.x1 : s.x - kk < b.x0;
+          if (VTIP && (udRide || (shipGd && TIP2) || (udGd && UDVTIP)) && b.down < 0 && edge && s.cslEdge !== b.i && objs.some(q => q !== b && q.kind === "slope" && q.ceil && q.down > 0 && Math.abs(q.x1 - b.x0) < 1 && Math.abs(q.y0 - b.y0) < 1)) continue;
+          if (edge && s.udS && udNext(s, b, h)) continue;
+          if (edge && s.cslEdge === b.i) {
+            if (s.y + h > b.y0 - 1) { s.vy = SLOPETIME ? -launchOff(b.rise, sp, rideT, m) : -(udGd || spGd ? UD_LAUNCH : CEIL_LAUNCH) * slopeLaunch(b.rise, sp); s.y = Math.min(s.y, b.y0 - h + 0.5); if (SHIPOVER && shipGd && s.vy < C.SHIP_DOWN) s.boost = true; }
+            s.cslEdge = undefined; continue;
+          }
+          const shipDown = shipGd && SHIPCEIL, riding = s.cslXe !== undefined;
+          // only the tip is met, from past the low end: not yet while it is under a unit deep, and no tip where the ceiling carries on level
+          const tip = (shipGd && SHIPTIP || UFOTIP && m === "ufo") && edge && !riding;
+          if (tip && s.y + h <= b.y0 + TIP_DEEP && s.y + h > b.y0) continue;
+          // a ceiling slope that climbs away from an upside-down spider keeps hold of it: the full Hellgate in GD (5th play, 2026-12-23,
+          // ticks 31181-31245 and 189.5 s), teleported onto a run of 45-degree slopes it goes up along them with vy 0; the sim let go and
+          // fell after them, up to 28 units behind. The cube too (UDSTICK). GDLM_CEILSTICK=0 = the old fall
+          const stick = CEILSTICK && (spGd || (UDSTICK && udGd)) && riding && b.down < 0 && !edge && s.vy >= 0 && s.y + h <= bot && bot - s.y - h <= sp.x * b.rise + 1.5;
+          // an upside-down cube thrown up at a ceiling slope that climbs away from it is on it a tick sooner than its feet get there, once
+          // the line is nearer than it moves in a tick (Half Past Twelve 40937291 in GD, 2026-12-25, tick 5331: 0.84 short of a 45-degree
+          // line at 0.5x, put on it and jumping the tick after; 3.17 short a tick before, still flying). MEASURED on that one landing;
+          // falling ceiling slopes and other modes left alone. GDLM_UDREACH=0 = the old landing
+          const reach = UDREACH && udGd && !s.mini && !riding && !wasSlope && b.down < 0 && !edge && s.vy > 0 && s.y + h <= bot && bot - s.y - h <= (s.x - px0) * b.rise;
+          if (stick || reach || (s.y + h > bot && s.y + h <= bot + C.SNAP + 2 && s.vy >= (shipDown && b.down > 0 ? slopeV : 0) - 1e-6)) {
+            s.y = bot - h; s.vy = m === "ufo" && shipDown && !(UFOCEIL2 && !inp.held) ? Math.min(s.vy, 0) : shipDown && !inp.held ? Math.min(s.vy, -2) : shipDown && SHIPKEEP ? Math.min(s.vy, 0) : 0; if (spGd || udRide || (udGd && TIP2)) s.grounded = true; if (udGd && s.mini) s.slMini = true; if (udGd && TIP2 && (!s.mini || JUMPPIN) && b.down > 0) { s.onSlope = true; s.slopeRise = b.rise; } s.cslRise = b.rise; rodeCeil = true; s.cslY0 = b.y0; s.cslXe = b.down > 0 ? b.x1 : -b.x0; s.cslEdge = edge ? b.i : undefined; if (UDEXT && udGd && !s.mini) udMark(s, b);
+            continue;
+          }
+        }
+        if (rides && s.y + h > bot && s.y + h <= bot + C.SNAP + 2 && s.vy >= Math.min(slopeV, 0) - 1e-6) {
+          s.y = bot - h; if (s.grav === -1) s.grounded = true;
+          s.vy = bot > b.y0 + 1e-6 || b.down < 0 ? Math.min(s.vy, slopeV) : Math.min(s.vy, 0);
+          // past the ceiling slope's low end (its corner still touching, a block carrying on level there) GD keeps an
+          // upside-down rider level: GDLM 120 v8 probe run 1797885098553, tick 39350, a spider teleported up onto the seam of a
+          // flipped 45-degree slope and a flat block stayed on the ceiling with vy 0; the sim had dropped it at vy -5.77.
+          // GDLM_CEILSEAM=0 = the old rule
+          const pastLow = CEILSEAM && (b.down > 0 ? s.x > b.x1 : s.x < b.x0);
+          if (s.grav === -1 && pastLow) s.vy = Math.min(s.vy, 0) > -1e-6 ? 0 : s.vy;
+          else if (s.grav === -1) { s.vy = slopeV; s.onSlope = true; }
+        } else if (s.y + h > bot + (rides ? C.SNAP + 2 : 0)) {
+          const i = C.INNER / 2;
+          const px = Math.max(b.x0, Math.min(b.x1, b.down > 0 ? s.x + i : s.x - i));
+          const under = b.down > 0 ? b.y1 - (px - b.x0) * b.rise : b.y1 - (b.x1 - px) * b.rise;
+          // GD pushes the player out below the line (collidedWithSlopeInternal, a slope whose floor is not on top: clamped to the
+          // box's bottom - half its height), not a death, past its upright side (ladder starts lab, Fantasy #1: a falling ball
+          // beside a steep turned slope moves down along it). GDLM_SLOPEPUSH=0 = the old kill
+          if (SLOPEPUSH && m !== "wave" && !(b.down < 0 && s.x < b.x0) && !(b.down > 0 && s.x > b.x1) && ov(s.x - i, s.x + i, s.y - i, s.y + i, b) && s.y + i > under) {
+            s.y = Math.max(bot, b.y0) - h; if (s.vy > 0) s.vy = 0; continue;
+          }
+          if (ov(s.x - i, s.x + i, s.y - i, s.y + i, b) && s.y + i > under) { if (HSLOPE && s.hArm > 0 && (m === "cube" || m === "robot" || m === "spider")) continue; s.dead = true; s.why = "slope"; s.killer = b.o; }
+        }
+      } else if (b.kind === "slope") {
+        // the tick the foot point passes the top of the slope it rides, GD holds the player at the top (its slope y is
+        // clamped to the slope's height, the player's speed is 0); the launch comes the tick after (GDLM 52 probe log,
+        // steps 828-829: y exactly the top, then the launch tick moves by one tick of gravity from 0)
+        if (!SLOPE_OLD && s.grav === 1 && (m === "cube" || (m === "ufo" && UFO_SLOPE) || (m === "ball" && BALL_FOOT) || LEG_FOOT(m) || SHIP_FOOT(m, s)) && wasSlope && s.slopeI === b.i && b.up > 0 && slopeTop(b, s.x, undefined, h) === null && slopeTop(b, px0, undefined, h) !== null) {
+          if (RIDE3 && m === "ship" && inp.held && yMoved - h > b.y1) { s.slopeRise = b.rise * b.up; s.slopeEdge = true; continue; }
+          s.y = b.y1 + h; s.grounded = true; s.onSlope = true; s.vy = 0; s.slopeRise = b.rise * b.up; s.slopeEdge = true; continue;
+        }
+        // an UPSIDE-DOWN wave diving into a floor slope dies head-on too (Deadlocked in GD, probe play 2026-12-12, step 3803: the
+        // whole-box rule gives GD's death tick; before, an upside-down wave skipped floor slopes). GDLM_WAVESLOPE=old = skip
+        // ... and since 2026-12-24 in every other way as well: a wave's gravity only turns its button round, so upside down it meets a
+        // floor slope by the upright wave's rules below. Before, it passed through one it reached level or going up (Geometrical
+        // Dominator's saved route slid on the band floor through three 2:1 peaks). GDLM_FLIPWAVE=0 = the old pass
+        if (m === "wave" && s.grav === -1 && !FLIPWAVE && ENV.GDLM_WAVESLOPE !== "old" && s.vy < 0 && !(s.dArm > 0) && touching(s, b)) {
+          const u = slopeTop(b, s.x + 1, 0), u0 = slopeTop(b, s.x, 0);
+          if (u !== null && u0 !== null && waveHeadOn(s, ENV.GDLM_WAVESURF === "old" ? u - u0 : Math.sign(b.up) * b.rise, false)) {
+            const ki = slopeTop(b, s.x, WSK);
+            if (ki !== null && s.y - WSK < ki) { s.dead = true; s.why = "slope"; s.killer = b.o; }
+          }
+          continue;
+        }
+        if (waveY !== null && (s.grav === 1 || FLIPWAVE) && b.up < 0 && s.x > b.x0 && s.x < b.x1 && (s.y === waveY || (s.vy === 0 && Math.abs(s.y - h - b.y1) < 1e-6))) {
+          const t = slopeTop(b, s.x, undefined, h);   // (a wave riding a 45-degree slope moves exactly along its line: the 0.05 keeps the contact)
+          if (t !== null && waveY - h < t + 0.05) { s.y = Math.min(waveY, t + h - 1e-3); if (!WAVEPARALLEL) s.vy = -1e-3; else waveAlong = s.vy, s.vy = -1e-3; }
+        }
+        // an upside-down player flying or falling into a FLOOR slope meets it with its head and dies within 15 / cos(angle) of the line,
+        // the mirror of CEILHEAD above (Theory of Everything 2 in GD, attempt 1798148304617, 2026-12-24: an upside-down mini ship held
+        // down onto a rising 45-degree floor, 21.8 over the line on tick 9352, 19.95 on 9353 = dead, limit 21.2 although it is mini).
+        // Before, only the wave met such a slope and every other mode went straight through. The other modes and the full-size ship
+        // (which slides under a CEILING slope when upright) by the same rule, UNMEASURED. GDLM_FLIPHEAD=0 = the old pass
+        if (SLOPEUNDER && s.grav === -1 && m !== "wave" && s.vy >= 0 && py0 + h <= b.y0 + 0.5 && touching(s, b)) {
+          s.y = b.y0 - h; s.vy = 0; s.grounded = true; s.onSlope = false; continue;
+        }
+        if (FLIPSHIP && s.grav === -1 && !s.mini && (m === "ship" || m === "ufo") && touching(s, b)) {
+          const on = flipShip(s, b, h, inp, sp, rideT); if (on === 2) rodeCeil = true; if (on) continue; }
+        if (FLIPHEAD && s.grav === -1 && m !== "wave" && touching(s, b)) {
+          const hh = m === "ship" ? 15 : h, k = hh * Math.tan(Math.atan(b.rise) / 2), px = b.up > 0 ? s.x + k : s.x - k;
+          const lim = px > b.x0 && px < b.x1 && s.vy * 0.9 < sp.x * b.rise * b.up ? slopeTop(b, s.x, undefined, hh) : null;
+          // only a player who CAME to the line dies: one who stood on the slope and flipped off it (a ball's tap on a rising slope) starts on it or
+          // inside it, and its tap is slower than the slope climbs (Hexagon Force in GD, log 1797080856014 tick 4369: 3.7 against 4.4, alive)
+          const was = lim !== null && py0 - hh < lim - (s.x - px0) * b.rise * b.up + 0.05;
+          if (lim !== null && !was && s.y - hh < lim) { s.dead = true; s.why = "slope"; s.killer = b.o; continue; }
+          if (HEADPUSH && m === "ball") headPush(s, b, h, sp);
+        }
+        if (touching(s, b) && spikeSlope(s, b, h)) { s.dead = true; s.why = "spike slope"; s.killer = b.o; continue; }
+        if ((s.grav !== 1 && !(FLIPWAVE && m === "wave")) || !touching(s, b)) continue;
+        // the UFO too (MEASURED 2026-11-26, the auto lab's v11 probe log, ticks 736-745: a mini UFO rides a 45-degree slope
+        // with its centre 9 + 9 tan(22.5) over the line, GD's foot rule with its own half; GDLM_UFO_SLOPE=old = the old corner)
+        // the ball too? Hexagon Force in GD (probe play 2026-12-12, tick 4325) landed a falling ball on a 1:2 slope 5.7 lower than the
+        // old corner rule, exactly where GD's foot rule puts it; but it then leaves the slope top 2 ticks before the sim. Across
+        // every probe log it changes no death, so it stays opt-in until the top is measured: GDLM_BALL_FOOT=1
+        // the wave's head-on test comes before the foot rule, whose point runs past a slope's high end (Deadlocked in GD, probe
+        // play 2026-12-12, step 4254: a wave diving at a 45-degree peak's top died; the foot point past the end skipped the slope)
+        // GDLM_WAVESLOPE=old = after it
+        // the head-on test reads the slope's own steepness, not two samples a unit apart: within a unit of the high end the second
+        // sample was clamped to the end and a 45-degree slope read as 0.3 (Deadlocked in GD, replay 7, tick 3595: a wave diving
+        // onto a peak 0.3 before its top died where the sim glided over). GDLM_WAVESURF=old = the two samples
+        const waveFirst = ENV.GDLM_WAVESLOPE !== "old";
+        // ... but not once the wave's centre is past the high end (the face is behind it): Blast Processing's plan dives over a
+        // 45-degree peak (309 at 5985, 75) with its centre 4.8 past the top and 4.4 over it, and clears in GD; Deadlocked's death
+        // was 0.3 BEFORE the top. GDLM_WAVEPAST=0 = the head-on test past the end too
+        const pastHigh = ENV.GDLM_WAVEPAST !== "0" && (b.up > 0 ? s.x > b.x1 : s.x < b.x0);
+        if (waveFirst && m === "wave" && s.vy < 0 && !(s.dArm > 0) && !pastHigh) {
+          const u = slopeTop(b, s.x + 1, 0), u0 = slopeTop(b, s.x, 0);
+          if (u !== null && u0 !== null && waveHeadOn(s, ENV.GDLM_WAVESURF === "old" ? u - u0 : Math.sign(b.up) * b.rise, false)) {
+            const ki = slopeTop(b, s.x, WSK);
+            if (ki !== null && s.y - WSK < ki) { s.dead = true; s.why = "slope"; s.killer = b.o; }
+            continue;
+          }
+        }
+        if (slopeRises(w, s, b, m, h, px0)) { lifted = true; continue; }
+        const gdFoot = m === "cube" || m === "wave" || (m === "ufo" && UFO_SLOPE) || (m === "ball" && BALL_FOOT) || LEG_FOOT(m) || SHIP_FOOT(m, s);
+        // the same tip holds a cube that lands past the top of a rising slope a falling one comes down from: not before it is over a unit deep,
+        // and it stands on the rising slope, whose quarter its jump then takes (Hexagon Force in GD, 2026-12-25, ticks 16817-16819: 0.8 deep
+        // and still falling, held at the top the tick after, jump 11.917 = 11.420 + 0.497; the sim landed and jumped a tick sooner at 11.420).
+        // GDLM_CUBETIP=0 = the falling slope's end catches it as a block
+        // level blocks behind the tip do not carry on from it either (25969464 in GD, tick 4049: a cube landing on them with its box still over the
+        // tip, 3.7 deep, is thrown off at 1.989 the tick after). GDLM_CUBETIPFLAT=0 = they do
+        if (CUBETIP && m === "cube" && !s.mini && !wasSlope) {
+          const kk = h * Math.tan(Math.atan(b.rise) / 2);
+          const peak = q => q.kind === "slope" && !q.ceil && q !== b;
+          if (b.up > 0 && s.x + kk > b.x1 - TIPNEAR && s.x - h < b.x1 && s.vy <= 0 && (objs.some(q => peak(q) && q.up < 0 && Math.abs(q.x0 - b.x1) < 0.5 && Math.abs(q.y1 - b.y1) < 0.5) || (TIP2 && !carriesOn(CUBETIPFLAT ? objs.filter(q => q.kind === "slope") : objs, b.x1, b.y1, 1, true)))) {
+            if (onTip(s, b, h)) tipNow = true;
+            continue;
+          }
+          if (b.up < 0 && s.x - kk < b.x0 && objs.some(q => peak(q) && q.up > 0 && Math.abs(q.x1 - b.x0) < 0.5 && Math.abs(q.y1 - b.y1) < 0.5)) continue;
+        }
+        // the ball too: falling past the top of a rising 45-degree slope it is held there a tick and thrown off at 2.222 (Grave #1 75214901 in GD,
+        // 2026-12-25, ticks 5008-5010 and 5075-5077), a level block behind that top or not. GDLM_BALLTIP=0 = no tip for the ball
+        if (BALLTIP && m === "ball" && !s.mini && !wasSlope && s.vy <= 0 && b.up > 0) {
+          const kk = h * Math.tan(Math.atan(b.rise) / 2);
+          if (s.x + kk > b.x1 && s.x - h < b.x1 && !carriesOn(objs.filter(q => q.kind === "slope"), b.x1, b.y1, 1, true)) {
+            if (onTip(s, b, h)) tipNow = true;
+            continue;
+          }
+        }
+        if (SHIPTIP && m === "ship" && !s.mini) {
+          const kk = 15 * Math.tan(Math.atan(b.rise) / 2);
+          if (b.up > 0 && s.x + kk > b.x1 && !wasSlope && s.vy <= 0 && !carriesOn(objs, b.x1, b.y1, 1, true)) {
+            if (onTip(s, b, h)) tipNow = true;
+            continue;
+          }
+          if (b.up < 0 && s.x - kk < b.x0 && !wasSlope && !carriesOn(objs, b.x0, b.y1, -1, true)) continue;   // still over the peak: the rising side's tip holds it
+        }
+        let top = slopeTop(b, s.x, gdFoot ? undefined : 15, m === "cube" || m === "ufo" || (m === "ball" && BALL_FOOT) || LEG_FOOT(m) || SHIP_FOOT(m, s) || (m === "wave" && WAVERIDE) ? h : 15), flatTop = false;   // the GD foot rule is measured on the cube only (ball: Hexagon Force's route at block 221 needs the old one)
+        // a cube falling onto a falling slope with its foot point still before the slope's high end lands on that end's level
+        // (MEASURED 2026-11-26, the auto beat lab's probe log, ticks 2612-2619: it stands there, then falls off and lands
+        // on the line); not while it is riding that slope. GDLM_DESC_TOP=0 = the old rule (no landing)
+        if (top === null && m === "cube" && !SLOPE_OLD && DESCTOP && b.up < 0 && s.x - h * Math.tan(Math.atan(b.rise) / 2) < b.x0 &&
+          !(wasSlope && s.slopeI === b.i) && !(s.dtI === b.i && (DESCHOLD ? s.x > b.x0 : s.dtN >= 2))) { top = b.y1; flatTop = true; }
+        if (top === null) { if (!wasSlope) overPeak(s, b, m, h, py0); continue; }
+        if (!waveFirst && m === "wave" && s.vy < 0 && !(s.dArm > 0)) {
+          const u = slopeTop(b, s.x + 1, 0), u0 = slopeTop(b, s.x, 0);
+          if (u !== null && u0 !== null && waveHeadOn(s, ENV.GDLM_WAVESURF === "old" ? u - u0 : Math.sign(b.up) * b.rise, false)) {
+            const ki = slopeTop(b, s.x, WSK);
+            if (ki !== null && s.y - WSK < ki) { s.dead = true; s.why = "slope"; s.killer = b.o; }
+            continue;
+          }
+        }
+        const slopeV = sp.x * b.rise * b.up / 0.9;
+        // over a falling slope's high end (centre before it) the margin is a block top's, 10 (MEASURED 2026-11-26, the auto
+        // beat lab's probe log, tick 3786: a spider 15.7 under the end's level falls on and dies, where 17 let it land)
+        const endMargin = LAND && b.up < 0 && s.x < b.x0 && ENV.GDLM_SLOPE_END !== "old" ? LAND : C.SNAP + 2;
+        // before a rising slope's foot (the foot point short of its low end, so top is the line drawn on below the slope)
+        // the slope catches only a player whose feet are within a block top's margin of the foot's level: a cube FALLING
+        // past the foot, its feet 14.6 under it, hits the side of the block under the slope (MEASURED 2026-11-28, Evgeni's
+        // GDLM auto theme hellgate probe logs, steps 1607 and 4201: the sim lifted it onto the slope, the game killed it).
+        // GDLM_SLOPE_FOOT=old = the old catch.
+        // The UFO is caught there (Geometrical Dominator in GD, 2026-12-24, tick 14916: falling, feet 11.4 under the foot's level, it was put
+        // on the line drawn on before the slope, 4 up). Not with its feet 24.5 under it (snow
+        // 137210453, 2026-12-26, tick 8160: it falls on and dies in the block under the slope); the cut between is a guess, the landing
+        // margin's 17. GDLM_UFODEEP=0 = however deep; GDLM_UFOFOOT=0 = as the cube
+        const belowFoot = underFoot(s, m, h, b);
+        const near = SLOPENEAR && b.up < 0 && !flatTop && !s.onSlope && !wasSlope && (m === "cube" || m === "robot" || m === "spider" || m === "ufo") && s.vy < slopeV ? 1 : 0;
+        if (SLOPESLOW && b.up < 0 && !flatTop && !s.onSlope && !wasSlope && m === "cube" && s.vy > slopeV) continue;
+        if (s.pin && m === "cube" && s.grav === 1 && b.up > 0 && s.y - h < top && s.y - h >= top - endMargin) { s.y = top + h; s.pin = 2; continue; }
+        if (MINIFOOT && m === "cube" && !belowFoot && !wasSlope && footCatch(s, b, h)) continue;
+        if (!belowFoot && s.y - h < top + near && s.y - h >= top - endMargin && (s.vy <= Math.max(slopeV, 0) + 1e-6 || (TWOSLOPES && m === "cube" && s.onSlope && !wasSlope && b.up > 0 && s.slopeI !== b.i))) {
+          s.y = top + h; s.grounded = true;
+          // a wave rides a floor slope only while its box is on a D block, its centre h / cos(angle) over the line (its own half in
+          // GD's foot rule, not the cube's 15); off the D block it dies on the slope the same tick (full Hellgate in GD, probe
+          // 2026-12-23, ticks 6624-6627: 7.07 over a 45-degree line, dead on the first tick clear of the last D block).
+          // GDLM_WAVERIDE=0 = the old free ride, 11.2 over the line
+          if (m === "wave" && WAVERIDE && !objs.some(d => d.kind === "modifier" && d.d.mod === "waveSafe" && touching(s, d))) { s.dead = true; s.why = "slope"; s.killer = b.o; continue; }
+          if (waveY !== null && b.up < 0) waveTop = b.y1;
+          if (flatTop) { s.vy = 0; s.dtN = s.dtI === b.i ? s.dtN + 1 : 1; s.dtI = b.i; }   // held two ticks at that level, then it falls off
+          else if (!SLOPE_OLD && (m === "cube" || m === "wave" || (m === "ufo" && UFO_SLOPE) || (m === "ball" && BALL_FOOT) || LEG_FOOT(m) || SHIP_FOOT(m, s))) { s.onSlope = true; s.vy = climbV(m, s, b, inp.held, wasSlope ? vyMoved : s.vy, slopeV); s.slopeRise = b.rise * b.up; s.slopeI = b.i; if (m === "wave" && b.up > 0) alongWave(s, yMoved, vyMoved); if (SINKSLOPE) standOn(s, b); }
+          else if (top < b.y1 - 1e-6 || b.up < 0) { s.onSlope = true; s.vy = slopeV; } else s.vy = 0;
+        } else if (s.y - h < top - C.SNAP - 2) {
+          const i = C.INNER / 2;
+          // GD pushes a player deep in a slope up onto it (PlayerObject::collidedWithSlopeInternal: below the slope's line it
+          // is set on the line, clamped to the slope box's top + half its height); only its upright side is a wall, met when the
+          // player's centre is still before it (preSlopeCollision). Ladder starts lab in GD, 2026-12-13: keep it moving's cube
+          // starts inside a flipped 22-degree slope, goes 30 up in one tick and rides down. GDLM_SLOPEPUSH=0 = the old kill
+          if (SLOPEPUSH && m !== "wave" && !(b.up < 0 && s.x < b.x0) && !(b.up > 0 && s.x > b.x1) && ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) {
+            s.y = Math.min(top, b.y1) + h; s.grounded = true; s.onSlope = true; s.vy = Math.min(s.vy, slopeV); s.slopeRise = b.rise * b.up; s.slopeI = b.i; continue;
+          }
+          if (ov(s.x - i, s.x + i, s.y - i, s.y + i, b)) { if (HSLOPE && s.hArm > 0 && (m === "cube" || m === "robot" || m === "spider")) continue; s.dead = true; s.why = "slope"; s.killer = b.o; }
+        }
+      }
+    }
+    if (waveAlong !== null && s.vy === -1e-3) s.vy = waveAlong;
+    if (tpNow && !s.dead && s.grav === tpGrav) { s.y = yMoved; s.vy = vyMoved; s.grounded = false; s.onSlope = false; landedOn.length = 0; }
+    // in GD's own order: GJBaseGameLayer::checkCollisions gathers the solids section by section (100-unit x sections by the
+    // object's x, left to right; inside one, by uniqueID = level-string order) and collides them LAST FIRST. So on a landing
+    // across two blocks the right / later one is compared with the take-off block, and the one GD remembers for the next
+    // jump is the left / earlier one (Stereo Madness 3195|3225 -> 3195, take-off 5325|5355 -> 5325, landing 5445|5475
+    // compares 5475: neither snaps, as in the game)
+    // GD's box test counts touching edges, so a cube standing across two blocks lands on both (ours lands on one: the
+    // second only touches once y is set): add every solid whose top is the feet and whose x span meets the player's
+    // ...and since it goes through them one after another, a cube set on a low line is tried with its new height on the ones that come after:
+    // two thin lines 6 apart on one spot, the lower one later in the level string, a cube 7 under the lower top: GD stands him on the UPPER
+    // one the same tick (151071450 in GD, 2026-12-25, tick 3555: y 189 where the sim had 183). GDLM_STACKLAND=0 = one landing a tick
+    if (STACKLAND && landedOn.length && !s.dead && s.grounded && LAND) {
+      let last = landedOn.length > 1 ? landedOn.slice().sort(bySec)[landedOn.length - 1] : landedOn[0];
+      for (const b of body) if (b.kind === "solid" && !b.oneway && !landedOn.includes(b) && bySec(last, b) < 0 && touching(s, b)) {
+        const f = feetOf(s, h), over = s.grav === 1 ? b.y1 - f : f - b.y0;
+        if (over > 0 && over <= LAND) { s.y = s.grav === 1 ? b.y1 + h : b.y0 - h; standOn(s, b); landedOn.push(b); last = b; }
+      }
+    }
+    if (landedOn.length && !s.dead) {
+      const f = feetOf(s, h), k = halfOf(s);
+      for (const b of body) if (b.kind === "solid" && !landedOn.includes(b) && b.x0 <= s.x + k && b.x1 >= s.x - k &&
+        Math.abs((s.grav === 1 ? b.y1 : b.y0) - f) < 1e-6) landedOn.push(b);
+    }
+    if (landedOn.length > 1) landedOn.sort(bySec);
+    // a cube that rode a slope keeps no jump-snap memory: run off a slope's top onto a block level with it, GD does not snap x
+    // to the block it last landed on before the slope (GDLM 120 random tower GD run 2, 2026-12-20: tick 35479, the sim moved
+    // 2.3 units, the game 1.3; the one unit grew into a ship 14 units low at a saw 30 s later). GDLM_SLOPESNAP=old = the old rule
+    if (wasSlope && ENV.GDLM_SLOPESNAP !== "old") s.snapI = undefined;
+    const xPreSnap = s.x;
+    const stood = LOWLAND && landedOn.length > 1 ? stoodOn(s, landedOn) : landedOn;
+    for (const o of stood) if (!SNAPOFF || s.x === xPreSnap || (o.x1 >= s.x - h && o.x0 <= s.x + h)) applySnap(w, s, o);
+    if (!s.dead) for (const b of rest) {
+      // a secret coin: its bit (the coin's object index among the level's coins, coinBit) goes into s.coins on touch
+      if (b.coin) { const k = coinBit(w, b); if (k >= 0 && !((s.coins || 0) & (1 << k)) && touching(s, b)) s.coins = (s.coins || 0) | (1 << k); continue; }
+      if (spent(s, b)) continue;
+      if (s.spT > s.tick && b.kind !== "hazard") continue;
+      if (b.kind === "hazard") {
+        let hitIt = HAZEDGE && !b.r && !b.obb ? touchingEdge(s, b) : touching(s, b);
+        if (hitIt && b.obb && !b.r) hitIt = OBB_PLAYER ? obbHit2(b, s.x, s.y, halfOf(s), s.mode === "wave" ? 0 : s.rot) : obbHit(b, s.x, s.y, halfOf(s));
+        if (hitIt && b.r) { const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+          const hh = halfOf(s);
+          if ((w.base || w).fixRadius) { const ex = cx - s.x, ey = cy - s.y, rr = hh + b.r * SAW_RK + SAW_PAD; hitIt = ex * ex + ey * ey < rr * rr; }
+          else { const dx = Math.max(Math.abs(cx - s.x) - hh, 0), dy = Math.max(Math.abs(cy - s.y) - hh, 0); hitIt = dx * dx + dy * dy < b.r * b.r; } }
+        if (hitIt) { s.dead = true; s.why = b.r ? "saw" : "spike"; s.killer = b.o; break; }
+      }
+      else if (b.kind === "modifier") { if (modTouch(s, b)) { if (b.d.mod === "stopDash") { if (s.dashing) { s.dashing = false; if (!MODOBB || !/ pad$/.test(s.act)) s.vy = 0; s.buffered = false; if (HOLD_DEAD) s.hDead = true; } } else if (b.d.mod === "force") { if (ENV.GDLM_FORCEBLOCK !== "0") { const P = b.o.props || {}, fid = P[530] || "0"; if (s.fTick !== s.tick) { s.fTick = s.tick; s.fIds = ""; } if ((fid === "0" && ENV.GDLM_FORCEID0 !== "old") || s.fIds.indexOf("|" + fid + "|") < 0) { s.fIds += "|" + fid + "|"; const F = +P[149] || 0, rx = P[131] !== undefined && ENV.GDLM_FORCEROTX !== "old" ? +P[131] : (b.o.rot || 0), ang = (90 - rx) * Math.PI / 180 + (b.o.flipY ? Math.PI : 0); const gs = FORCEFLY ? 1 : forceShare(s.mode);
+        // the ROUND force block (3645) works inside a circle, 15 x its scale + the player's half, and weaker away from its middle.
+        // FITTED on one pass only (Dash in GD, knowledge/mains gdruns 22 ticks 2133-2152: a ball at 3x, force 4, scale 1.78: 0.170 a
+        // tick at the middle, 0.107 39.7 to the side, nothing from 42.2 away). GDLM_FORCECIRCLE=0 = it does nothing, as before.
+        if (b.d.round) {
+          const dx = s.x - b.o.x, r = 15 * (+P[128] || +P[32] || 1) + 15;
+          if (FORCECIRCLE && Math.hypot(dx, s.y - b.o.y) < r) s.fPend = (s.fPend || 0) + Math.round(F * Math.sin(ang) * gs * 0.0709 * (1 - 0.411 * dx * dx / (r * r)) * 1e5) / 1e5;
+        } else s.fPend = (s.fPend || 0) + Math.round(F * Math.sin(ang) * FORCE_DT * gs * 1e5) / 1e5; } } }
+        else if (b.d.mod === "flipHead") s.fhArm = 2; else if (b.d.mod === "noAutoJump") s.najArm = 2; else if (b.d.mod === "waveSafe") s.dArm = 2; else if (b.d.mod === "headSafe") s.hArm = 2; } }
+      else if (b.kind === "unsupported") { if (touching(s, b)) { s.dead = true; s.why = b.d.what + " is not simulated yet"; s.killer = b.o; break; } }
+      else if (b.kind === "orb") { if (s.ring && !flyHold && orbTouch(px0, py0, rot0, s, b)) useOrb(w, s, b); }
+      // a pad at a teleport portal's exit is not touched on the teleport tick (Deadlocked in GD, probe play 2026-12-12, tick
+      // 2580: the yellow pad under the -90 portal's exit fired a tick after the sim's). GDLM_TPPAD=old = the same tick
+      // ...nor a gravity portal there (Fingerdash in GD, probe play 2026-12-12, step 4711: the normal-gravity portal at the 747's
+      // exit flipped the cube a tick after the teleport)
+      // ...unless GD's collision loop meets it AFTER the portal (Water #4 in GD, ladder starts lab 2026-12-13: the blue pad at
+      // its 747's exit, later in the level string and in the same 100-unit section, flipped the cube on the teleport tick).
+      // GJBaseGameLayer::collisionCheckObjects walks the x sections round the player's pre-teleport x (one list per section,
+      // in object order) and tests each later object with the teleported rect; an earlier one, or one in a section outside
+      // that range, waits a tick. GDLM_TPORDER=0 = always a tick later (the 12-12 rule).
+      // Speed, mode and size portals wait the same way (35280911 in GD, 2026-12-25, tick 582: the 0.5x portal at the exit, one section before the
+      // 747, slowed the cube a tick later). GDLM_TPWAIT=0 = at once
+      else if ((b.kind === "pad" || b.kind === "gravity" || TPWAIT && (b.kind === "speed" || b.kind === "mode" || b.kind === "size")) && s.tpAt === s.tick && s.tick != null && ENV.GDLM_TPPAD !== "old" && !tpAfter(w, s, b)) continue;
+      // a pad that only the cube just grown by a size portal reaches is taken a tick later, from the floor (151575889 in GD, 2026-12-25, tick
+      // 1654, the same in three plays). GDLM_GROWPAD=0 = the same tick
+      else if (GROWPAD && b.kind === "pad" && s.grew && !touching(Object.assign(clone(s), { mini: true }), b)) continue;
+      else if (b.kind === "pad") { const shipAt = PADSHIP && m === "ship" && s.mode === m && s.grounded && !s.onSlope && !wasSlope && s.y !== yMoved - carried ? yMoved - carried : null;
+        if ((shipAt !== null ? touching(Object.assign(clone(s), { y: shipAt }), b) : touching(s, b) || (PADFIRST && m === "cube" && s.grounded && !s.wasG && !s.onSlope && s.mode === m && s.y !== yMoved && underPad(s, b, yMoved))) && padHit(s, b)) {
+        // a pad touched on the tick the cube also lands on a block: GD takes the pad first, so the landing never snaps it up
+        // (MEASURED 2026-11-26, the auto beat lab's probe log, tick 3283: y stays 0.55 inside the block's top, then 16 up);
+        // GDLM_PADLAND=old = the old order
+        const gPad = s.grav, padBall = m === "ball" && BALLPAD;   // the ball too, and off a blue pad (gravity already turned): the same main level runs. GDLM_BALLPAD=0 = old
+        const landed = (m === "cube" || padBall) && s.grounded && !s.wasG && !(PADONSLOPE && s.onSlope) && ENV.GDLM_PADLAND !== "old" && (PADFIRST || Math.abs(s.y - yMoved) < 10), yl = s.y;
+        const ufoSat = m === "ufo" && s.wasG && ENV.GDLM_PADLAND !== "old" && Math.abs(s.y - yMoved) < 1;
+        // the same for a cube standing on the ground or a block: auto beat 2's probe log, tick 4582, a pink pad from the
+        // ground moves the cube 0.048 down on the launch tick (one gravity step at vy 0), so it later grazed a yellow pad
+        // the sim missed by 0.03. GDLM_PADSIT=old = the cube keeps its y.
+        const cubeSat = (m === "cube" || padBall) && s.wasG && ENV.GDLM_PADLAND !== "old" && ENV.GDLM_PADSIT !== "old" && Math.abs(s.y - yMoved) < 1 && !onFloor(s) || tpNext && s.grounded && Math.abs(s.y - yMoved) < 1;
+        usePad(w, s, b);
+        if (SPPADLAND && b.d.act === "spider") spiderPadLand(w, s, yl);
+        if (shipAt !== null && s.mode === "ship" && s.vy * gPad > 0 && s.y === yl) s.y = shipAt;
+        // nor does a moved block that came down on a jumping cube's feet put it on its top on the tick a pad there throws it: the pad is taken first
+        // (27786218 in GD, 2026-12-26, tick 1793: upside down, a blue pad under the block, 9.87 lower without). GDLM_PADLIFT=0 = on the block first
+        if (PADLIFT && lifted && s.y === yl) { s.y = yMoved; lifted = false; }
+        // a pad taken on the tick a slope would launch the player wins: no launch after it, and no
+        // gravity on that tick (ball, blue: 34851342 tick 8367; cube, pink: 57871639 tick
+        // 6894, yellow: 34447420 tick 14509, in GD, 2026-12-25). GDLM_PADEDGE=0 = the launch replaces the pad's throw
+        const offEdge = PADEDGE && s.slopeEdge && s.used[s.used.length - 1] === b.i; if (offEdge) s.slopeEdge = false;
+        // a ball a pad throws off its ceiling has no coyote tap left, on the very next tick (as the orb's throw in Blast Processing, above; player 2
+        // of 27786218 in GD, 2026-12-25, tick 6937: a pink pad on the press's tick, no flip). GDLM_PADOG=0 = one tick more
+        if (PADOG && s.og && s.mode === "ball" && s.vy * s.grav > 0) s.og = false;
+        // a UFO sitting on a block launched by a pad keeps that tick's gravity step too (v11 probe log, tick 851: 0.023 under
+        // the top, then up)
+        if (!offEdge) padFrom(w, s, b, m, landed || ufoSat || cubeSat, cubeSat, yl, yMoved, carried, gPad, wasSlope ? py0 + (vyMoved - vy0) * C.DTS : null, vy0);   // off an edge the slope's own step stays
+        // ...nor snaps it sideways: Back On Track in GD (probe play 2026-12-12, tick 8922) took a yellow pad on the tick it met a
+        // block's corner and kept its x; the sim's jump snap moved it 0.448 ahead, a tick early off the next ledge, and it died.
+        // GDLM_PADSNAPX=old = the old snap
+        if (landed && s.vy * s.grav > 0 && ENV.GDLM_PADSNAPX !== "old") s.x = xPreSnap;
+        // ...and a pad that turns gravity under a ceiling stands him on it the same tick, since the blocks come after the pad (151071450
+        // in GD, 2026-12-25, tick 1053: a blue pad with a block 3.8 into the cube's head, level on it at once). GDLM_PADFLIPLAND=0 = a tick later
+        if (PADFLIPLAND && LAND && m === "cube" && s.mode === m && s.grav !== gPad && !s.grounded && !s.dead && s.vy * s.grav <= 0) flipStands(w, s, h, body); } }
+      else if (b.kind === "speed") { if (touchingP(s, b)) { s.sp = b.d.speed; s.used.push(b.i); } }
+      else if (b.kind === "mode") { if (touchingP(s, b)) { s.used.push(b.i); const g0 = s.grounded && s.wasG; enterMode(s, b); if (s.dead) break;
+        // a ball rolling into a spider portal: GD takes the portal before the floor, and the smaller spider (13.5) no longer
+        // reaches it, so this tick's gravity step stays (GDLM 120 v10, tick 32381: y -0.029, vy -0.129). GDLM_SHRINKFALL=0 = a tick later
+        // A cube too (141079854 tick 3057, 151677971 tick 2309 in GD: y -0.049, vy -0.216). GDLM_SHRINKCUBE=0 = the ball only
+        if (g0 && (m === "ball" || (SHRINKCUBE && m === "cube")) && s.mode === "spider" && ENV.GDLM_SHRINKFALL !== "0" && Math.abs(s.y - yMoved) < 1) { s.y = yMoved; s.vy = vyMoved; s.grounded = false; }
+        // a spider standing on a block when it turns into the taller cube is stood up on it the same tick (152343286 tick 5867, 29416734 tick
+        // 5437 in GD, 2026-12-25), on the band's floor a tick later (152430888, 15020). GDLM_CUBESTAND=0 = always a tick later
+        if (g0 && CUBESTAND && m === "spider" && s.mode === "cube" && !s.onSlope && Math.abs(s.y - yMoved) < 1) standTaller(s, h, body);
+        // a robot standing on something when it turns into a cube is a standing cube: with the button held it jumps the very next tick, at full speed (141079854
+        // tick 2341, 26618473 tick 3590, 35280911 tick 17418 in GD, 2026-12-25). GDLM_ROBOTCUBE=0 = it lands first and jumps a tick later
+        if (g0 && m === "robot" && s.mode === "cube" && ROBOTCUBE) { s.grounded = true; s.wasG = false; } } }
+      else if (b.kind === "gravity") { if (touchingP(s, b)) { s.used.push(b.i);
+        // a cube standing on the ground when it takes a gravity portal keeps that tick's gravity step (moved down by it, vy then
+        // halved by the flip): the landing never puts it back (MEASURED 2026-11-26, the auto beat lab's probe log, ticks
+        // 2675-2697: y -0.024 at the next frame, vy 0.108 up); GDLM_FLIPGND=old = the old rule (vy 0)
+        // the spider too (GDLM 120 v10, tick 35293, off a ceiling: y +0.029, vy +0.065; v8's log tick 39378 the same).
+        // GDLM_FLIPSPIDER=0 = the spider starts from vy 0
+        if ((m === "cube" || (m === "spider" && ENV.GDLM_FLIPSPIDER !== "0") || (m === "robot" && FLIPROBOT && !s.onSlope && s.cslXe === undefined && !rodeCeil && Math.abs(s.y - yMoved) < 1)) && (s.wasG || tpNext) && ENV.GDLM_FLIPGND !== "old" && !onFloor(s) && (s.grav === 1 ? vyMoved < 0 : vyMoved > 0)) { s.y = yMoved; s.vy = vyMoved; }
+        gravityPortal(s, b); } }
+      else if (b.kind === "teleport") { if (!TP_FIRST) teleportsOf(w, s, b); }
+      else if (b.kind === "dual") { if (touchingP(s, b)) { s.used.push(b.i); s.dualReq = b.d.dual ? 1 : -1; if (b.d.dual) { s.portalY = b.o.y; if (!s.p2) s.dualFree = DUALFREE && !!b.o.props && String(b.o.props[111]) === "1"; } else if (s.p2) s.soloY = b.o.y; } }
+      else if (b.kind === "size") { if (touchingP(s, b)) { s.used.push(b.i); if (s.mini !== b.d.mini) { const up = s.mini && GROWSTAND && ((m === "cube" && s.wasG) || (GROWSHIP && m === "ship")) && s.mode === m && s.grounded && !s.onSlope && Math.abs(s.y - yMoved) < 1;
+        if (s.mini) s.grew = true; s.mini = b.d.mini; s.act = b.d.name;
+        // a cube standing on something when it grows is stood on it at its new height the same tick, since the solids come after the portal
+        // (151575889 in GD, 2026-12-25, tick 1654: 129 -> 135 at once). GDLM_GROWSTAND=0 = a tick later
+        if (up) { s.y += s.grav * (15 - h); s.vy = 0; } } } }
+    }
+    if (WAVELAND && m === "wave" && (s.mode === "cube" || s.mode === "robot") && !s.dead) waveLands(s, py0, body);
+    if (!rodeCeil && SHIPTIP && (s.cslEdge !== undefined || droppedOff(s, m)) && (m === "ship" || (UFOCEIL2 && m === "ufo")) && s.mode === m && (s.grav === 1 || (FLIPSHIP && !s.mini)) && !s.dead) { s.vy = -s.grav * launchOff(s.cslRise || 1, sp, rideT, m); s.y = yMoved; if (SHIPOVER && s.vy < C.SHIP_DOWN) s.boost = true; }
+    if (s.udL) { if (m === "cube" && s.mode === m && s.grav === -1 && !s.mini && !s.grounded && !s.act && !s.dead) s.vy = Math.round((s.x - px0) / C.DTS * s.udL * 900) / 1000; s.udL = undefined; }
+    if (s.udS && udExtend(s, m)) rodeCeil = true;
+    if (!rodeCeil && (s.cslXe !== undefined || s.cslEdge !== undefined)) { s.cslXe = undefined; s.cslY0 = undefined; s.cslEdge = undefined; }
+    // the tick after the top: the launch, whatever the player lands on in that tick (a block level with the top)
+    if (NAJLAND && s.najArm > 0 && !(s.fhArm > 0) && s.grounded && !s.wasG && inp.held && s.mode === "cube") s.najHold = true;
+    if (s.slopeEdge && !s.onSlope) { s.slopeEdge = false; if ((m === "cube" || (m === "ufo" && UFO_SLOPE) || (m === "ball" && BALL_FOOT) || LEG_FOOT(m) || (m === "ship" && (SHIPTIP || SHIPFOOT))) && !s.dead) { if ((m === "ufo" || SLOPETIME) && Math.abs(s.y - yMoved) < 1) s.y = yMoved;   // the launch tick keeps its gravity step, a block level with the top does not hold it (8 of 8 in the v10 run)
+      s.vy = SLOPETIME ? s.grav * launchOff(s.slopeRise || 1, sp, rideT, m) : s.grav * slopeLaunch(s.slopeRise || 1, sp) * (m === "ufo" ? (s.mini ? UFO_MINI_LAUNCH : 1) : s.mini && !MINI_LAUNCH_OLD ? MINI_LAUNCH : 1) * (m === "ball" ? BALL_LAUNCH : 1); s.grounded = false; } }
+    else if (s.slopeEdge && s.onSlope && !wasSlope && !tipNow) s.slopeEdge = false;
+    const thr = s.grav === 1 ? thrU : thrD; s.thr = thr;
+    if (thr0 !== undefined && !s.dead) throwOff(s, thr0, thr || 0);
+    if (s.pin) s.pin--;
+    s.slT = s.onSlope || rodeCeil || (rideT && s.mode !== m) ? rideT + 1 : undefined;   // a mode portal on the slope does not end the ride (v10, tick 29490: cube 7 ticks + ball 9 = 16)
+    if (s.slT === undefined) s.slMini = undefined;
+    turnOf(s, m, sp, px0, py0, grav0);
+    orbSpin = null; ballBy = null;
+    if (s.used.length > 8) s.used = usedNear(w.objects, s.used, (s.x - px0 > 30 ? px0 : s.x) - 80);   // after a teleport ahead its own portal stays in the list for this tick (skipCheck reads it: TowerOfSkill 5's last door)
+    if ((w.base || w).needCoins || (w.base || w).coinGates) coinsMissed(w, s);
+    if (s.y > w.skyY || s.y < -300) { s.dead = true; s.why = "sky"; }
+    if (s.x >= w.endX && !s.dead) s.done = true;
+    s.tick++;
+    return s;
+  }
+
+  // a heavy job may be asked to give its slot back (tools/heavy.js: pause / yield); the solver and every replay offer it
+  // here: a pause waits in place and goes on with nothing lost. In the browser there is no globalThis.gdlmYield.
+  const yieldNow = () => { const f = typeof globalThis !== "undefined" && globalThis.gdlmYield; if (f) f(); };
+  const NONE = { press: false, held: false };
+  function idle(s) { return s.dashing ? { press: false, held: true } : NONE; }
+  const PRESS = { press: true, held: true };
+  const RELEASE = { press: false, held: false };
+
+  // how long a run may last: the level's length at 0.5x and 5 s; a level that turns its gameplay (2900) goes up, down and
+  // back over the same x, so it gets three times that, or one length per turn (a tower that folds back once a floor)
+  function maxTicksOf(w) {
+    const b = w.base || w, q = b.trig && b.trig.queue;
+    // a level with 2902 portals may send the player back in x: one more length per portal (a same-side tower goes back once a floor)
+    if (b.nTp2 === undefined) b.nTp2 = b.objects.filter(o => o.id === 2902).length;
+    return Math.ceil((b.endX / (SPEEDS[0].x * 60) + 5) * C.TPS) * ((q && q.rots.length ? Math.max(3, q.rots.length + 1) : 1) + b.nTp2);
+  }
+  // Replay input events: [{tick, type: "press"|"release"}]; a plain number = a tap at that tick.
+  // o.until: stop at that tick (a check that only asks about one spot); the result then says partial: true
+  // o.from: the path holds only the states from that tick on (path[0] is tick `from`): a check that runs a long level a
+  // thousand times and looks at one spot copies nothing it will not read
+  function run(w, events, o) {
+    envFresh();
+    yieldNow();
+    const ev = new Map(), ev2 = new Map();   // ev2: player 2's button (an event with p2: true; GDLM_ROOMS touch triggers)
+    for (const e of events || []) {
+      if (typeof e === "number") { ev.set(e, "press"); if (!ev.has(e + 1)) ev.set(e + 1, "release"); }
+      else if (e.p2) ev2.set(e.tick, e.type);
+      else ev.set(e.tick, e.type);
+    }
+    const s = startState(w), path = [clone(s)];
+    let held = false, held2 = false;
+    const max = maxTicksOf(w), stop = o && o.until < max ? o.until : max, verdict = !!(o && o.verdict), asGame = !!(o && o.asGame) && ENV.GDLM_SPIDERNOW !== "0";   // (the options: lib/runcache.js)
+    // How high GD lets a player go: node y 2790 (2700 over the ground) in a level without "dynamic level height" (kA37), however low its objects end:
+    // Time #2 (32614529) fell up from tick 3300 and died at 2700.93 on 4260, alive at 2697.56. Only a recorded play is replayed that way: a search
+    // keeps the lower sky (300 above the highest object), so it never finds a route up there. GDLM_SKYGD=0 = that sky for all
+    const sky0 = w.skyY, skyGD = asGame && ENV.GDLM_SKYGD !== "0" && isFinite(sky0) && !/(?:^|,)kA37,1(?:,|;|$)/.test(w.header || "");
+    if (skyGD) w.skyY = 2700;
+    try { while (!s.dead && !s.done && s.tick < stop) {
+      const e = ev.get(s.tick);
+      let press = false;
+      if (e === "press") { press = true; held = true; }
+      if (e === "release") held = false;
+      const e2 = ev2.get(s.tick);
+      if (e2 || held2) { const p2press = e2 === "press"; if (p2press) held2 = true; if (e2 === "release") held2 = false;
+        step(w, s, { press, held, p2press, p2held: held2 }); }
+      else step(w, s, { press, held, spNow: asGame && e === undefined && ev.get(s.tick + 1) === "press" });
+      if (!verdict) path.push(clone(s));
+    } } finally { w.skyY = sky0; }
+    const res = { path, dead: s.dead, done: s.done, why: s.why, killer: s.killer, end: clone(s) };
+    if (stop < max && !s.dead && !s.done) res.partial = true;
+    if (verdict) { delete res.path; res.ticks = s.tick + 1; }
+    else if (o && o.from > 0) res.path = path.slice(o.from);
+    return res;
+  }
+
+  // ---- solver ----
+  // Fewest presses. Each action is placed in the middle of its window: the run of steps
+  // where doing it still beats the level with the same number of presses.
+  function solve(w, opts) {
+    ENV = envSnap();
+    const limit = (opts && opts.maxStates) || 3000000;
+    const memo = new Map();
+    let far = null, states = 0;
+    const key = s => [s.tick, Math.round(s.y * 2), Math.round(s.vy * 4), s.grav, s.sp, s.dashing ? 1 : 0,
+                      s.grounded ? 1 : 0, s.lb > 0 ? s.lb : 0, s.hDead ? 1 : 0, s.used.filter(i => fwOf(w, s).objects[i].x > s.x - 40).join("."), D.dualKey(s.p2), s.hd || 0, s.ch || 0, COINKEY(w, s), s.it ? JSON.stringify(s.it) : ""].join(":");
+    const canPress = (s) => {
+      if (s.grounded) return true;
+      const fw = fwOf(w, s);
+      for (const b of nearDyn(fw, s, near(fw, s.x, s.y))) if (b.kind === "orb" && (!s.used.includes(b.i) || multiOf(b)) && orbTouch(s.x, s.y, s.rot, s, b)) return true;
+      return false;
+    };
+
+    const trail = [];
+    function cost(s0) {
+      const s = clone(s0), chain = [];
+      let tail = Infinity;
+      for (;;) {
+        if (++states > limit) throw new Error("solver gave up: too many states");
+        if ((states & 4095) === 0) yieldNow();
+        if (s.done) { tail = 0; break; }
+        if (s.dead) { if (!far || s.x > far.x) { far = clone(s); far.trail = trail.slice(); } break; }
+        const p = canPress(s), r = s.dashing;
+        if (p || r) {
+          const k = key(s);
+          if (memo.has(k)) { tail = memo.get(k); break; }
+          chain.push({ s: clone(s), k, p, r });
+        }
+        step(w, s, idle(s));
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const c = chain[i];
+        if (c.p) { const j = clone(c.s); step(w, j, PRESS); trail.push({ tick: c.s.tick, type: "press" }); tail = Math.min(tail, 1 + cost(j)); trail.pop(); }
+        if (c.r) { const j = clone(c.s); step(w, j, RELEASE); trail.push({ tick: c.s.tick, type: "release" }); tail = Math.min(tail, cost(j)); trail.pop(); }
+        memo.set(c.k, tail);
+      }
+      return tail;
+    }
+
+    let s = startState(w);
+    const total = cost(s);
+    if (total === Infinity) return { ok: false, clicks: [], trail: far && far.trail, dieAt: far, why: far && far.why, killer: far && far.killer, states };
+    const clicks = [];
+    let need = total, guard = 0;
+    while (guard++ < 500) {
+      const t = clone(s), good = [];
+      let finished = false;
+      for (;;) {
+        if (t.done) { finished = true; break; }
+        if (t.dead) break;
+        if (canPress(t)) { const j = clone(t); step(w, j, PRESS); if (1 + cost(j) === need) good.push({ kind: "press", s: clone(t), after: j }); }
+        if (t.dashing) { const j = clone(t); step(w, j, RELEASE); if (cost(j) === need) good.push({ kind: "release", s: clone(t), after: j }); }
+        step(w, t, idle(t));
+      }
+      if (need === 0 && finished && !good.some(g => g.kind === "release")) break;
+      if (need === 0 && finished) break;
+      if (!good.length) break;
+      let hi = good.length - 1, lo = hi;
+      while (lo > 0 && good[lo - 1].kind === good[hi].kind && good[lo - 1].s.tick === good[lo].s.tick - 1) lo--;
+      const pick = good[Math.floor((lo + hi) / 2)];
+      clicks.push({ type: pick.kind, tick: pick.s.tick, lo: good[lo].s.tick, hi: good[hi].s.tick, x: pick.s.x,
+                    act: pick.kind === "press" ? pick.after.act : "release",
+                    ms: Math.round((good[hi].s.tick - good[lo].s.tick + 1) / C.TPS * 1000) });
+      if (pick.kind === "press" && !pick.after.dashing) clicks.push({ type: "release", tick: pick.s.tick + 1, auto: true });
+      s = pick.after;
+      if (pick.kind === "press") need--;
+    }
+    const events = clicks.map(c => ({ tick: c.tick, type: c.type }));
+    return { ok: true, clicks: clicks.filter(c => !c.auto), events, states };
+  }
+
+  // ---- sweep solver ----
+  // Goes forward one step at a time keeping every distinct state (merged into small buckets of
+  // height and speed), trying hold and release at each frame boundary (every 4 steps = 60 fps;
+  // the user has "Click Between Steps" off). Works for every mode, uses no recursion, and its
+  // answer is an exact replay (merging only drops near-duplicates). Fewest presses wins.
+  // A TRAP PORTAL (2026-11-25, Dash): a portal every route that takes it dies after is not a requirement either. Dash's 1x
+  // speed portal at x 2745 (beside the cube portal) slows a cube that then meets spikes a move trigger lowers into its
+  // lane 700 units on; at 3x it passes first. gdsolver's real-game plan goes under that portal too. So when the strict
+  // sweep (no portal skipped) finds no way, the sweep runs again ranking skips last (allowSkips): a route found then
+  // is kept, and the portals it passes untaken are named in trapSkips -- the no-skip checks take them as known
+  // (skipCheck's ignore). opts.noTraps: the strict answer only.
+  // portals of one effect stacked at one x, TRANSITIVELY (2026-11-29, Deadlocked's three slanted 0.5x portals at x 27399 /
+  // 27421 / 27429: 27399 and 27429 are 30 apart, so a pairwise "< 30" left 27399 out of the stack the route took at 27429 and
+  // skipCheck called a clean route a skip). near(b, c): the pair rule; the stack is every portal reachable by it.
+  // A FORK (2026-12-02, FINAL DESTINATION -- a 2013 Top 1 -- at block 985): two portals of DIFFERENT effects in one
+  // column, each in its own opening of a wall (a ship portal in the low gap, a cube portal in the high one): the player
+  // picks a way, and taking one passes the other. So portals at one x (centres under 20 apart) with a solid lying between
+  // their boxes are one requirement too, like a stack. G: stackGroups' groups, merged in place (every member of a merged
+  // group points to the same list).
+  function forkGroups(w, P, G) {
+    const cx = b => (b.x0 + b.x1) / 2, solids = w.items.filter(b => b.kind === "solid");
+    for (let k = 0; k < P.length; k++) for (let m = k + 1; m < P.length; m++) {
+      const a = P[k], b = P[m]; if (Math.abs(cx(a) - cx(b)) >= 20 || G[k] === G[m]) continue;
+      // a solid across the column between their centres (a portal's box is taller than the gap it sits in: FINAL
+      // DESTINATION's portals overlap the wall's blocks by 13 units each side)
+      const cy = b => (b.y0 + b.y1) / 2, lo = cy(a) < cy(b) ? a : b, hi = lo === a ? b : a, x = (cx(a) + cx(b)) / 2;
+      if (cy(hi) - cy(lo) < 45) continue;
+      if (!solids.some(s => s.x0 <= x && s.x1 >= x && s.y0 >= cy(lo) && s.y1 <= cy(hi))) continue;
+      const merged = [...new Set(G[k].concat(G[m]))].sort((p, q) => p - q);
+      for (const i of merged) G[i] = merged;
+    }
+    return G;
+  }
+  function stackGroups(P, eff, near) {
+    const g = P.map(() => null);
+    for (let k = 0; k < P.length; k++) { if (g[k]) continue; const comp = [k], seen = new Set([k]);
+      for (let q = 0; q < comp.length; q++) for (let m = 0; m < P.length; m++) if (!seen.has(m) && eff(P[m]) === eff(P[comp[q]]) && near(P[m], P[comp[q]])) { seen.add(m); comp.push(m); }
+      for (const m of comp) g[m] = comp; }
+    return g;
+  }
+  function solveSweep(w, opts) {
+    ENV = envSnap();
+    opts = opts || {};
+    // opts.coarse: coarse to fine (Evgeni 2026-11-29: "start with some not that per frame search ... if not backtrack to
+    // lower grained"). The button may change only every 40 ticks (10 frames), then 8, then the full 4-tick sweep, each only
+    // if the coarser one finds no way. GDLM 78: K40 11.8 s, K8 258 s, K4 357 s, all clear; the human plan re-times every
+    // press after, so the coarse route is only its start (tools/sweepgrain.js, PERF.md "Sweep grain").
+    if (opts.coarse && !opts.every) {
+      // where the coarse pass dies, a fine zone (every frame) from ZB before the death to ZA after it, and the coarse pass
+      // again; up to opts.refine (8) times, a zone widened when it dies inside one, each rerun carried on from the last save
+      // before the change (opts.snaps / resume), so the backtrack stays local and cheap (Evgeni 2026-11-29 on Deadlocked: "we straight go down from
+      // 10->1?" -- it used to give up after 4 rounds and re-solve the whole level every 2 frames, then every frame).
+      // Then the plain ladder.
+      const ZB = 600, ZA = 150, zones = []; let last = null, snaps = [], changeX = null, bailX = null;
+      // bigger merge buckets too (~2x: PERF.md), and only the 16 calmest flying states kept outside the fine zones
+      // (flyCap; ~2x again on GDLM 78 / 44 / 73: PERF.md "Flying, the calmest corridor")
+      const c0 = Object.assign({ loose: true, flyCap: 16, aim: ENV.GDLM_AIM ? (ENV.GDLM_AIM === "line" ? "line" : true) : undefined }, opts, { coarse: false, every: 40 });
+      for (let i = 0; i <= (opts.refine != null ? opts.refine : 8); i++) {
+        // carry on from the last save before the zone that changed (none on the first round or after the cap drop)
+        const from = changeX == null || ENV.GDLM_NORESUME ? null : snaps.filter(q => q.maxX < changeX - 30).pop() || null;
+        const kept = from ? snaps.filter(q => q.t <= from.t) : [];
+        snaps = kept; SWEEPSTATS.resumed = (SWEEPSTATS.resumed || 0) + (from ? 1 : 0);
+        const c = last = solveSweep(w, Object.assign({}, c0, { zones: zones.slice(), snaps, resume: from || undefined }));
+        if (c.timeout) return c;
+        if (c.ok) { c.every = 40; c.zones = zones; if (c0.flyCap) c.flyCap = c0.flyCap; return c; }
+        // the capped pass is a gamble: when it dies, the cap goes for the rest (zone reruns with it cost more than they
+        // won: GDLM 76 16.3 s against 6.8 s uncapped)
+        if (c0.flyCap) { c0.flyCap = 0; i--; changeX = null; continue; }
+        const dx = c.dieAt ? progressX(c.dieAt) : null;
+        if (dx == null) break;
+        if (ENV.GDLM_ZDBG) console.log("zone round", i, Math.round(dx / 30), JSON.stringify(zones.map(z => [Math.round(z[0] / 30), Math.round(z[1] / 30), z[2]])));
+        // zones over a third of the level: the level is hard all through, the whole-level ladder is cheaper
+        if (zones.reduce((a, z) => a + z[1] - z[0], 0) > (w.endX || 1) / 3) { bailX = dx; break; }
+        const z = zones.find(z => dx >= z[0] - ZA && dx <= z[1] + ZA);
+        if (z) { z[0] -= ZB; z[1] = Math.max(z[1], dx) + ZA; } else zones.push([dx - ZB, dx + ZA]);
+        changeX = z ? z[0] : dx - ZB;
+      }
+      // opts.noFallback: stop here (tools/sweepgrain.js --nofallback: profile the coarse pass alone on a hard level)
+      if (opts.noFallback && last) return Object.assign(last, { every: 40, zones });
+      // the finer passes are the backtrack: the whole front (no flying cap, no open-air merge)
+      const fo = Object.assign({}, opts, { coarse: false, flyCap: 0, flyMerge: 0 });
+      // a bail-out keeps what the coarse pass already cleared: the ladder first carries on from the coarse save ~2 zone
+      // lengths before the death that stopped it (its front is real states, so a route found is a real run), and only when
+      // that finds nothing does it start over from the level's start. flylab E: the coarse pass died at block 243 after 4
+      // zones, and the whole-level K8 redo was ~60% of the 50 s solve (2026-11-29, PERF.md "Refine from the save").
+      if (bailX != null && !ENV.GDLM_NORESUME) {
+        const sv = snaps.filter(q => q.maxX < bailX - 2 * ZB).pop();
+        if (sv) for (const k of (opts.ladder || ["8L", 8, 4])) {
+          const L = typeof k === "string" && k.endsWith("L"), e = parseInt(k, 10);
+          const c = solveSweep(w, Object.assign({}, fo, { every: e, resume: sv, snaps: null }, L ? { loose: true } : {}));
+          SWEEPSTATS.tailTries = (SWEEPSTATS.tailTries || 0) + 1;
+          if (c.timeout) return c;
+          if (c.ok) { c.every = e; c.tailFrom = sv.maxX; if (L) c.loose = true; return c; }
+        }
+      }
+      // "8L" = K8 with the loose buckets first (y 3 units, vy 1): the 3x mini corridor (tools/flylab.js A) 6.8 -> 2.0 s;
+      // a route it finds is a real run all the same (merging only drops states)
+      for (const k of (opts.ladder || ["8L", 8])) {
+        const L = typeof k === "string" && k.endsWith("L"), e = parseInt(k, 10);
+        const c = solveSweep(w, Object.assign({}, fo, { every: e }, L ? { loose: true } : {}));
+        if (c.timeout) return c;
+        if (c.ok) { c.every = e; if (L) c.loose = true; return c; }
+      }
+      const f = solveSweep(w, fo); f.every = 4; return f;
+    }
+    let r = sweepOnce(w, opts);
+    if (r.ok || r.timeout || opts.allowSkips || opts.anyRoute || opts.noTraps || opts.goal) return r;
+    // Rounds (2026-12-02, demon world -- the 2013 Top 1 -- at block 162): the skips-allowed route passes a decoy gravity
+    // portal the strict search took and died after (a trap), and LATER portals the strict search never got to, since it
+    // died first: their reach is Infinity, so the one-round check read them as "never touched, stuck there" and gave up
+    // on a level the skips-allowed sweep beats. Now: the traps found before the strict death are marked (noEffect), the
+    // strict search runs again past them, and only a portal it then gets near and never takes ends it, as before.
+    const traps = [], ignore = new Set();
+    let first = r;
+    for (let round = 0; round < 8; round++) {
+      // the strict search again with skips allowed would play all its lines a second time to add those it dropped; r._log has
+      // what they need of it (sweepOnce0), so only they are played (2026-12-23, PERF.md "Passes that start over"). No log
+      // (a strict route turned down at the end, a cut front, a very big search): the whole search again.
+      const log = ENV.GDLM_SKIPLOG === "0" ? null : r._log;
+      if (log && !log.seeds.length) return first;
+      const r2 = sweepOnce(w, Object.assign({}, opts, { allowSkips: true, snaps: null, resume: null, after: log || undefined }));
+      if (!r2.ok) return first;
+      const path = r2._path, deathX = r.dieAt ? progressX(r.dieAt) : Infinity;
+      let fresh = 0, beyond = false;
+      for (let k = 0; k < 64; k++) {
+        const sk = skipCheck(w, path, r2.events, ignore);
+        if (!sk || !sk.killer) break;
+        const i = (w.base || w).objects.indexOf(sk.killer);
+        if (i < 0 || ignore.has(i)) break;
+        // a trap is a portal some route TOOK and then died after (Dash); one no state of the strict search ever touched is
+        // out of the route's reach, and passing around it is the no-skip rule's "stuck there" (tests/mechanics.js, 2026-11-29)
+        // -- unless it lies past where the strict search died: no verdict yet, the next round's strict search judges it
+        const kk = w.routeP ? w.routeP.findIndex(b => b.i === i) : -1;
+        const at = progressX(sk.dieAt);
+        if (kk >= 0 && r._reach && r._reach[kk] > 0.5) { if (at > deathX + 30 && fresh) { beyond = true; break; } return first; }
+        ignore.add(i); traps.push({ i, name: sk.skipped, at: +at.toFixed(1) }); fresh++;
+        for (const b of [w.routeP && w.routeP[kk], ...(w.items || []).filter(b => b.i === i)]) if (b) b.trap = true;
+      }
+      if (!beyond) {
+        r2.trapSkips = traps; r2.excused = [...ignore];
+        r2.trapWhy = `every route taking ${traps.length === 1 ? "it" : "them"} died (the strict search stopped at x ${first.dieAt ? progressX(first.dieAt).toFixed(0) : "?"}: ${first.why || "?"})`;
+        return r2;
+      }
+      // the traps so far marked: the strict search again, past them
+      r = sweepOnce(w, Object.assign({}, opts, { snaps: null, resume: null }));
+      if (r.timeout) return first;
+      if (r.ok) { r.trapSkips = traps; r.excused = [...new Set([...(r.excused || []), ...ignore])]; r.trapWhy = `every route taking ${traps.length === 1 ? "it" : "them"} died (the strict search first stopped at x ${first.dieAt ? progressX(first.dieAt).toFixed(0) : "?"}: ${first.why || "?"})`; return r; }
+      if (r.dieAt && first.dieAt && progressX(r.dieAt) > progressX(first.dieAt)) first = r;   // report the furthest strict death
+    }
+    return first;
+  }
+  // what the last sweeps cost (tools/sweepgrain.js prints it): state steps, sweep ticks, the widest front
+  const SWEEPSTATS = { steps: 0, ticks: 0, maxFront: 0, byMode: {}, ticksByMode: {}, byCol: [], frontByCol: [] };
+  // the next level (tools/sweepgrain.js --json, when the caller gives these arrays): per block of progress the steps that
+  // died (deadByCol), merged into a twin (mergeByCol), were cut by the flying / front caps (cutByCol), ran in a later pass
+  // than the first (retryByCol: fine zones, the ladder, the skip pass), the ticks there (ticksByCol), the wall time (msByCol) and the
+  // wasted work by how it ended (wDeadByCol / wMergeByCol / wCutByCol: when a line dies, loses a merge to a twin or is cut,
+  // the steps it ran since it split off)
+  const now = typeof performance !== "undefined" && performance.now ? () => performance.now() : () => Date.now();   // byCol: steps per block of progress, frontByCol: the biggest front there (tools/sweepgrain.js --json)
+  // the flyers' corridor grid for one band (opts.aim in the sweep): V[c * R + r] = the cost to go from block c, row r
+  // (15 units from lo) to the next portal or the end; Infinity = shut or a dead end
+  function aimTable(w, lo, hi, h) {
+    const key = Math.round(lo) + ":" + Math.round(hi) + ":" + h, memo = w._aim || (w._aim = new Map());
+    let A = memo.get(key); if (A) return A;
+      const R0 = Math.floor(lo / 15), R = Math.max(1, Math.ceil(hi / 15) - R0), C = Math.ceil(w.endX / 30) + 2;
+      const shut = new Uint8Array(C * R), endc = new Uint8Array(C), V = new Float32Array(C * R);
+      for (let r = 0; r < R; r++) { const y = (R0 + r) * 15 + 7.5; if (y - h < lo || y + h > hi) for (let c = 0; c < C; c++) shut[c * R + r] = 1; }
+      for (const b of w.items) {
+        if (b.kind === "mode" || b.kind === "gravity" || b.kind === "dual") { const c = Math.floor((b.x0 + b.x1) / 60); if (c >= 0 && c < C) endc[c] = 1; continue; }
+        if (b.kind !== "solid" && b.kind !== "hazard" && b.kind !== "slope") continue;
+        const c0 = Math.max(0, Math.ceil((b.x0 - h - 15) / 30)), c1 = Math.min(C - 1, Math.floor((b.x1 + h - 15) / 30 - 1e-9));   // the cell's middle inside the box
+        const r0 = Math.max(0, Math.floor((b.y0 - h - 7.5) / 15) - R0 + 1), r1 = Math.min(R - 1, Math.ceil((b.y1 + h - 7.5) / 15) - R0 - 1);
+        for (let c = c0; c <= c1; c++) for (let r = r0; r <= r1; r++) shut[c * R + r] = 1;
+      }
+      for (let c = C - 1; c >= 0; c--) for (let r = 0; r < R; r++) {
+        const i = c * R + r;
+        if (shut[i]) { V[i] = Infinity; continue; }
+        // the middle pays (Evgeni 2026-11-29: "slightly easier to fly through the middle"): rows to the nearest shut cell
+        // above or below in this block, 4 or more = free, each row closer costs 1.5
+        let up = 0, dn = 0; while (up < 4 && r + up + 1 < R && !shut[i + up + 1]) up++; while (dn < 4 && r - dn - 1 >= 0 && !shut[i - dn - 1]) dn++;
+        const pen = 1.5 * (4 - Math.min(up, dn, 4));
+        if (c === C - 1 || endc[c + 1]) { V[i] = pen; continue; }
+        let best = Infinity;
+        for (let d = -2; d <= 2; d++) {
+          const q = r + d; if (q < 0 || q >= R) continue;
+          if (d === 2 && shut[(c + 1) * R + r + 1] || d === -2 && shut[(c + 1) * R + r - 1]) continue;
+          const v = V[(c + 1) * R + q] + Math.abs(d); if (v < best) best = v;
+        }
+        V[i] = best + pen;
+      }
+      // the line: per block the middle of the rows with the lowest cost (the corridor, or the climb to its mouth)
+      const line = new Float32Array(C);
+      for (let c = 0; c < C; c++) { let m = Infinity, a = 0, n = 0;
+        for (let r = 0; r < R; r++) { const v = V[c * R + r]; if (v < m - 1e-6) { m = v; a = r; n = 1; } else if (Math.abs(v - m) < 1e-6) { a += r; n++; } }
+        line[c] = n ? (R0 + a / n) * 15 + 7.5 : NaN; }
+      // tight[c]: a corridor narrower than 6 open rows within the next 8 blocks (the cap keeps the whole front there)
+      const tight = new Uint8Array(C); let last = -1e9;
+      for (let c = C - 1; c >= 0; c--) { let open = 0; for (let r = 0; r < R; r++) if (!shut[c * R + r]) open++;
+        if (open > 0 && open < 6) last = c; tight[c] = last - c <= 8 ? 1 : 0; }
+      A = { R0, R, C, V, shut, line, tight }; memo.set(key, A);
+    return A;
+  }
+  function sweepOnce(w, opts) {
+    const p = GAMEONLY; GAMEONLY = ENV.GDLM_GAMEONLY !== "0";
+    // SWEEPSTATS.passes (an array the caller gives, tools/sweepgrain.js --passes): each sweep a solve took, in order: its grain, from
+    // which tick, how far it came and what it cost -- a slow solve is mostly passes that start over
+    const P = SWEEPSTATS.passes, t0 = P ? now() : 0, n0 = SWEEPSTATS.steps;
+    try {
+      const r = sweepOnce0(w, opts);
+      if (P) P.push({ every: opts.every || 4, cap: opts.flyCap || 0, loose: !!opts.loose, skips: !!opts.allowSkips, zones: (opts.zones || []).length, from: opts.after ? opts.after.t0 : opts.resume ? opts.resume.t : 0,
+        ok: r.ok, diedAt: r.dieAt ? Math.round(progressX(r.dieAt) / 30) : null, why: r.ok ? "" : r.why, steps: SWEEPSTATS.steps - n0, ms: Math.round(now() - t0) });
+      return r;
+    } finally { GAMEONLY = p; }
+  }
+  function sweepOnce0(w, opts) {
+    const K = opts.every || 4, CAP = opts.cap || 6000;
+    // opts.zones: [[x0, x1], ...] where the button may change every 4 ticks (a frame) inside an otherwise coarse sweep
+    // opts.modeK: {ship: 80, ...} a coarser grain per mode (outside fine zones)
+    const MK = opts.modeK || null, FC = opts.flyCap || 0, FCR = opts.flyCapRoom != null ? opts.flyCapRoom : +(ENV.GDLM_FCR || 0);
+    const inZone = st => { const x = progressX(st); for (const z of opts.zones) if (x >= z[0] && x <= z[1]) return true; return false; };
+    const ZK = (opts.zones && opts.zones.length) || MK ? st => { const x = progressX(st); if (opts.zones) for (const z of opts.zones) if (x >= z[0] && x <= z[1]) return 4; return (MK && MK[st.mode]) || K; } : null;
+    const maxTicks = maxTicksOf(w);
+    // states merged by y to 1 unit and vy to 0.5 a tick (opts.fine: y to 1/4, vy to 0.05), and by the objects used
+    // that are not yet behind: an object stays in the key until the player is 40 units past its RIGHT EDGE. It was 40
+    // past its centre, but a portal's skip is counted only 15 past its right edge: for a wide portal (Electroman's flat
+    // gravity portal at block 804, 75 wide) a route that took it and one that did not merged in between, the merge
+    // could keep the one that did not, and the no-skip rule then dropped it: every way through was lost
+    // (2026-11-24; tools/stuck.js --sweeps found it)
+    // opts.loose: y to 3 units, vy to 1 (bigger buckets: fewer states; PERF.md "Sweep grain")
+    const FY = opts.fine ? 4 : opts.loose ? 1 / 3 : 1, FV = opts.fine ? 20 : opts.loose ? 1 : 2;
+    const usedX1 = fw => { if (!fw.usedX1) { fw.usedX1 = fw.objects.map(o => o.x); for (const b of fw.items) if (b.i != null && b.x1 > fw.usedX1[b.i]) fw.usedX1[b.i] = b.x1; } return fw.usedX1; };
+    usedX1(w);
+    // a level that turns its gameplay: the frame and the trigger queue's channel are part of the state (frameWorld)
+    const rotL = !!(w.trig && w.trig.queue && w.trig.queue.rots.length);
+    // opts.flyMerge Q: a flyer with more than 2Q units of room to the nearest wall merges by y to Q units and vy to 1 (the
+    // open air is "free": nearby heights there lead to the same choices; near a wall the buckets stay fine)
+    const FM = opts.flyMerge || (ENV.GDLM_FLYMERGE !== undefined && ENV.GDLM_FLYMERGE !== "" ? +ENV.GDLM_FLYMERGE : 15);   // GDLM_FLYMERGE Q: every pass merges open-air flyers; default 15 since 2026-12-13 (PERF.md), GDLM_FLYMERGE=0 = off (the fine passes' flyMerge: 0 falls through to it, as tested)
+    // slT: how long it has ridden the slope decides its launch (launchOff), so two lines that differ only there are two lines. Merged, Hexagon
+    // Force's dual balls lost the one that gets through at block 664 (2026-12-25). GDLM_SLOPEKEY=0 = merged as before (lib/dual.js too)
+    const fkey = (s, held) => [FM && s._clr > 2 * FM ? "o" + Math.round(s.y / FM) : Math.round(s.y * FY), FM && s._clr > 2 * FM ? Math.round(s.vy) : Math.round(s.vy * FV), s.grav, s.mode, s.sp, s.dashing ? 1 : 0,
+      s.grounded ? 1 : 0, held ? 1 : 0, held && s.hDead ? 1 : 0, s.ring ? 1 : 0, s.swingPend ? 1 : 0, s.lb > 0 ? s.lb : 0, SLOPEKEY && s.slT ? Math.min(s.slT, 24) : 0,
+      s.used.filter(i => usedX1(rotL ? fwOf(w, s) : w)[i] > s.x - 40).join("."), D.dualKey(s.p2, SLOPEKEY), COINKEY(w, s)].join(":") + (rotL ? ":" + (s.hd || 0) + ":" + (s.ch || 0) + ":" + Math.round(s.x) : "");
+    // opts.start: solve the rest of the level from this state (opts.held: the button is down there)
+    const s0 = opts.start ? clone(opts.start) : startState(w), T0 = s0.tick || 0, held0 = !!opts.held;
+    // the sweep fires only gameplay triggers (GAMEONLY): a start state carried in from a full run keeps the deco triggers'
+    // fired keys it can never use, and every state that fires anything copied them all (GLUNGUS after its rooms, 2026-12-18:
+    // 185 kB of fired keys a state, the sweep out of 4 GB in 11 min). Keep the live ones only.
+    if (GAMEONLY && s0.fired && w.trig) { const f = {}; let n = 0, m = 0;
+      for (const k in s0.fired) { n++; const t = trigOf(w, k); if (t && t.live) { f[k] = s0.fired[k]; m++; } }
+      if (m < n) s0.fired = f; }
+    // The intended route, not just the fewest presses (the user on a Deadlocked map: "the player skips
+    // the portal ... in normal levels you usually dont skip portals"). Ranked in order: portals (mode,
+    // gravity, speed, size, teleport) passed without taking them, then orbs and pads passed unused,
+    // then presses. opts.anyRoute: presses only, as before.
+    const route = !opts.anyRoute;
+    if (route && !w.routeP) {
+      const by = kinds => w.items.filter(b => kinds.includes(b.kind)).sort((a, b) => a.x1 - b.x1);
+      w.routeP = by(["mode", "gravity", "speed", "size", "teleport", "dual"]); w.routeO = by(["orb", "pad"]);
+      // portals of the same effect stacked at one x (a column of two gravity portals so any height takes
+      // one) are one requirement: skipping counts only when the player passes the last of them having
+      // taken none. g[k] = index of the group's last member in routeP.
+      const eff = b => b.kind + ":" + (b.d.mode || "") + ":" + (b.d.grav != null ? b.d.grav : "") + ":" + (b.d.speed != null ? b.d.speed : b.d.name);
+      const P = w.routeP, cx = b => (b.x0 + b.x1) / 2;
+      w.routeGroup = forkGroups(w, P, stackGroups(P, eff, (b, c) => Math.abs(cx(c) - cx(b)) < 30));
+    }
+    // then, in flying modes, ticks spent within NEAR units of a wall (solid, hazard, slope or the
+    // band's floor/roof): the user on the same map, "he waves way too close to the border"
+    const NEAR = 12, NEAR_MAX = 45;
+    const DUALHUG = !(typeof process !== "undefined" && process.env && process.env.GDLM_DUALHUG === "0");
+    const DUALALIGN = !(typeof process !== "undefined" && process.env && process.env.GDLM_DUALALIGN === "0");
+    // GDLM_DUALMIRROR=N (an experiment, off by default; Evgeni 2026-12-13 on Hexagon Force's dual ship: "almost everywhere after
+    // the dual there is some landing/release for alignment, otherwise duals are impossible"): in a flying dual a front over N is
+    // cut to the N most mirror-aligned states (alignErr in 5-unit steps, then the usual rank), so the first moves kept after
+    // a dual portal are the landings / releases that put both flyers on the band's floor and roof, and the search then stays
+    // near the mirror. tools/dualalign.js measures a route's mirror error.
+    // mirror-first front in flying duals: the default since 2026-12-13 (PERF.md "Flying duals: the mirror-first front"); GDLM_DUALMIRROR=0 = off
+const DUALMIRROR = (() => { const v = typeof process !== "undefined" && process.env && process.env.GDLM_DUALMIRROR; return v !== undefined && v !== "" ? +v : 500; })();
+    // how far two dual flyers are from full symmetry: mirrored (opposite gravity) = y1 - floor vs roof - y2 and
+    // vy1 = -vy2; same gravity = y1 = y2 and vy1 = vy2 (the velocity term in units per 8 ticks)
+    const alignErr = st => {
+      const q = st.p2; if (!q) return 0;
+      if (q.grav !== st.grav && isFinite(st.floorY) && isFinite(st.ceilY))
+        return Math.abs((st.y - st.floorY) - (st.ceilY - q.y)) + 8 * Math.abs(st.vy + q.vy);
+      return Math.abs(st.y - q.y) + 8 * Math.abs(st.vy - q.vy);
+    };
+    // opts.aim (with flyCap; off by default, PERF.md "Aiming ahead, tried": the aiming layout 3x faster, GDLM 78 1.8x
+    // slower; aim: "line" ranks by distance to the grid's best line instead of the cost): the corridor read ahead as a grid -- the "cube game" of flying (Evgeni 2026-11-29: "reduce the
+    // flying into a cube game", "if i need to fly to a corridor up i see it early like 3 seconds ahead"). Per flying band a
+    // cost-to-go over blocks x 15-unit rows: a cell the player's box would touch is shut, a move is up to 2 rows a block
+    // (the wave's 45 degrees), each row moved costs 1 and a row beside a wall 3. A flyer in a gap that ends shut (a dead
+    // end ahead) is ranked last however much room it has now. Mode / gravity / size portals end the look-ahead.
+    const tightAt = st => { const lo = isFinite(st.floorY) ? st.floorY : 0, hi = isFinite(st.ceilY) ? Math.min(st.ceilY, w.skyY - 210) : w.skyY - 210;
+      const A = aimTable(w, lo, hi, halfOf(st) - 2), c = Math.floor(progressX(st) / 30); return c >= 0 && c < A.C && A.tight[c]; };
+    const aimV = st => {
+      if (!opts.aim) return 0;
+      const lo = isFinite(st.floorY) ? st.floorY : 0, hi = isFinite(st.ceilY) ? Math.min(st.ceilY, w.skyY - 210) : w.skyY - 210;
+      const A = aimTable(w, lo, hi, halfOf(st) - 2);
+      // where it is now and where its line takes it in 24 ticks (a wave flying at a roof has room now and none soon)
+      const at = (x, y) => { const c = Math.floor(x / 30), r = Math.floor(y / 15) - A.R0; if (c < 0 || c >= A.C) return 0;
+        let v = Infinity; for (let d = -1; d <= 1; d++) { const q = r + d; if (q >= 0 && q < A.R) v = Math.min(v, A.V[c * A.R + q] + 4 * Math.abs(d)); }
+        return v === Infinity ? 1e9 : v; };
+      const x = progressX(st), T = +(ENV.GDLM_AIMT || 12), sp = SPEEDS[st.sp] || SPEEDS[1];
+      if (opts.aim === "line") { const c = Math.floor((x + sp.x * T / 4) / 30), y = st.y + st.vy * T / 4;
+        return c >= 0 && c < A.C && A.line[c] === A.line[c] ? Math.abs(y - A.line[c]) : 0; }
+      return Math.max(at(x, st.y), at(x + sp.x * T / 4, st.y + st.vy * T / 4));
+    };
+    const hug = st => {
+      st._clr = 0; if (!FLY[st.mode] && st.mode !== "wave") return 0;   // returns 100000 (very near) or 1 (near): hg = 100000 x very + near
+      let lo = isFinite(st.floorY) ? st.floorY : 0, hi = isFinite(st.ceilY) ? st.ceilY : Infinity;
+      const fw = fwOf(w, st);
+      for (const b of nearDyn(fw, st, near(fw, st.x, st.y))) {
+        if (b.kind !== "solid" && b.kind !== "hazard" && b.kind !== "slope") continue;
+        if (b.x1 < st.x - 6 || b.x0 > st.x + 6) continue;
+        if (b.y1 <= st.y && b.y1 > lo) lo = b.y1; else if (b.y0 >= st.y && b.y0 < hi) hi = b.y0;
+      }
+      // near = closer than half the room to the middle (capped at 1.5 blocks): Jumper's ship kept
+      // 12-15 units off spike rows with 150-210 of room under a flat 12-unit rule (visuals, 2026-11-23)
+      const h = halfOf(st), c = Math.min(st.y - lo, hi - st.y) - h, room = (hi - lo) / 2 - h; st._clr = c;
+      // two tiers, ranked in this order: within NEAR (12) of a wall, then within the room-scaled
+      // distance (one count alone traded a few very close passes for fewer moderate ones)
+      // the wave only moves at 45 degrees: holding the middle half of a flat corridor made a run of
+      // 3-frame zigzags (Deadlocked map, 14.6 s); it keeps the middle 70% instead, longer legs
+      const share = st.mode === "wave" ? 0.3 : 0.5;
+      return c < NEAR ? 100000 : c < Math.min(NEAR_MAX, Math.max(NEAR, room * share)) ? 1 : 0;
+    };
+    // THE USER'S RULE (2026-11-23, firm): "we need to stop accepting those secret ways by the solvers.
+    // especially in official levels. if the solver skips something, its 99% wrong." A route that passes a
+    // portal (mode, gravity, speed, size, teleport) without taking it is dropped, not ranked: the solve
+    // reports where it got stuck ("skipped <portal> at x"). opts.allowSkips: the old ranking (debugging).
+    const strict = route && !opts.allowSkips;
+    // fewest skipped portals first; orbs/pads skipped (so) are only counted, never ranked: an orb may be a decoy
+    // and taking it is not the level's requirement (the user, 2026-11-24)
+    const better = (a, b) => a.sp !== b.sp ? a.sp < b.sp : a.hg !== b.hg ? a.hg < b.hg : a.cost < b.cost;
+    // "would this portal change nothing" is judged on the state crossing the portal's CENTRE, as skipCheck judges it;
+    // judged 15 past its right edge instead, a ball flipping gravity in Electroman's lower lane (block 804) had normal
+    // gravity there, its untaken normal-gravity portal counted as no change, it won the sweep and the final skipCheck
+    // (gravity flipped at the centre) then rejected the whole solve (2026-11-24)
+    if (route && !w.routeC) { const cx = b => (b.x0 + b.x1) / 2; w.routeC = w.routeP.map((b, k) => k).sort((a, b) => cx(w.routeP[a]) - cx(w.routeP[b])); }
+    const skips = (n, st) => {  // advance the node's own pointers past what the player has now passed
+      let { pi, oi, sp, so, ci, ne, skippedAt } = n;
+      while (ci < w.routeC.length && (w.routeP[w.routeC[ci]].x0 + w.routeP[w.routeC[ci]].x1) / 2 <= st.x) {
+        const k = w.routeC[ci]; if (noEffect(w.routeP[k], st, w)) { ne = ne ? new Set(ne) : new Set(); ne.add(k); } ci++;
+      }
+      while (pi < w.routeP.length && w.routeP[pi].x1 < st.x - 15) {
+        const grp = w.routeGroup[pi];
+        if (pi === Math.max(...grp) && reach[pi] <= REACH && !(ne && ne.has(pi)) && !grp.some(k => usedIn(st, w.routeP[k].i))) { sp++; skippedAt = w.routeP[pi]; }
+        pi++;
+      }
+      while (oi < w.routeO.length && w.routeO[oi].x1 < st.x - 15) { if (!usedIn(st, w.routeO[oi].i)) so++; oi++; }
+      n.pi = pi; n.oi = oi; n.sp = sp; n.so = so; n.skippedAt = skippedAt; n.ci = ci; n.ne = ne;
+    };
+    // reach[k]: the nearest any search state came to portal k (see the loop below); here because skips()
+    // reads it from the very first node (solveFrom starts past portals: it threw before, 2026-11-23)
+    const REACH = 60, reach = route ? w.routeP.map(() => Infinity) : [];
+    // A node of the front is one line of play: its state s and the button's changes so far (ev: a chain of { t, h, up }, newest
+    // first). Where a line does not split, its state is stepped in place and its node kept: only a line that splits is copied
+    // (every tick used to copy every state and keep it for good; the copies and their clearing away were a quarter of a long search)
+    const copyNode = n => ({ s: clone(n.s), cost: n.cost, held: n.held, ev: n.ev, pi: n.pi, oi: n.oi, sp: n.sp, so: n.so, hg: n.hg, ci: n.ci, ne: n.ne, skippedAt: n.skippedAt, ln: n.ln, _ae: 0, _aim: 0 });
+    const copyFront = f => f.map(copyNode);
+    let front = [copyNode({ s: s0, cost: 0, held: held0, ev: null, pi: 0, oi: 0, sp: 0, so: 0, hg: 0, ci: 0, ne: null, skippedAt: null, ln: 0 })];
+    if (route && !rotL) { skips(front[0], s0); front[0].sp = front[0].so = 0; }
+    const eventsOf = node => {
+      const ev = [];
+      for (let e = node.ev; e; e = e.up) ev.push({ tick: e.t, type: e.h ? "press" : "release" });
+      return ev.reverse();
+    };
+    // opts.onCheckpoint(events, state, held): every opts.checkpointSecs (default 30) seconds, the best
+    // route so far (events from T0, the state it has reached), so a long solve that is stopped can
+    // carry on from there (tools/difficulty_solve.js writes it to local/difficulty/NN.part.json)
+    const CK = (opts.checkpointSecs || 30) * 1000; let ckAt = Date.now() + CK;
+    let far = null, won = null, peak = 0;
+    const SS = SWEEPSTATS.deadByCol ? SWEEPSTATS : null, colOf = st => Math.max(0, Math.floor((rotL ? progressX(st) : st.x) / 30));
+    if (SS) SS.pass = (SS.pass || 0) + 1;
+    // A portal no state of the search ever came within REACH units of (a decorative one far above the play,
+    // ClockWood's ball portal at y 675, Spooky Dash's teleport at y 1605) is not a requirement; one the search
+    // got near and still never took is (the no-skip rule: stuck there). reach[k]: the nearest any state came
+    // to portal k's group while approaching it.
+    const boxGap = (st, b) => Math.max(0, b.x0 - (st.x + 15), (st.x - 15) - b.x1, b.y0 - (st.y + 15), (st.y - 15) - b.y1);
+    // opts.snaps (an array): the front saved every SNAP ticks, so a rerun that changes only what lies ahead (a new or
+    // stricter zone in the coarse pass) carries on from the last save before the change (opts.resume) instead of from
+    // the start (Evgeni 2026-11-29: "the whole point of checkpoints and sections is just to redo things quicker").
+    // Nodes change as the search goes on, so a save is a copy of the front, and so is what a rerun starts from.
+    const SNAP = opts.snapEvery || 480; let tStart = T0;
+    if (opts.resume) { const R = opts.resume; front = copyFront(R.front); for (let k = 0; k < reach.length; k++) reach[k] = R.reach[k]; far = R.far; peak = R.peak; tStart = R.t; }
+    // log: what a strict search leaves for the skips-allowed one after it (opts.after). That one is this one plus the lines
+    // dropped here for a skipped portal (a line with no skip always beats a twin with one), so it needs only those lines (seeds: { t, n },
+    // the node after tick t) and, per tick from the first of them on, what they would have met: the keys of the front (a
+    // twin loses), what changed in reach, how many flyers and lines there were (the caps). null: not kept, too big or the front was cut.
+    const LOGKEYS = 1e6, noLog = !strict || opts.goal || opts.keep;
+    let log = noLog ? null : opts.resume ? (opts.resume.log ? { ...opts.resume.log, seeds: opts.resume.log.seeds.slice(), ticks: opts.resume.log.ticks.slice() } : null) : { seeds: [], ticks: [], t0: -1, reach: null, keys: 0 };
+    const after = opts.after || null; let si = 0;
+    if (after) { front = []; for (let k = 0; k < reach.length; k++) reach[k] = after.reach[k]; tStart = after.t0; }
+    let timedOut = false;
+    const evAt = (node, held, was, t) => held === was ? node.ev : { t, h: held, up: node.ev };   // the line's button changes, with this tick's
+    for (let t = tStart; t < maxTicks && (front.length || (after && si < after.seeds.length)) && !won; t++) {
+      // opts.deadline (ms since epoch): a search past it stops and says so (seedsolve's time limit per repair, Evgeni 2026-11-29)
+      if (opts.deadline && (t & 31) === 0 && Date.now() > opts.deadline) { timedOut = true; break; }
+      if (opts.snaps && (t - T0) % SNAP === 0 && t !== tStart) { let mx = -Infinity; for (const n of front) { const x = progressX(n.s); if (x > mx) mx = x; }
+        opts.snaps.push({ t, front: copyFront(front), reach: reach.slice(), far, peak, maxX: mx, log: log && { ...log, seeds: log.seeds.slice(), ticks: log.ticks.slice() } }); }
+      const near = [];
+      if (route && !rotL && front.length) for (let k = 0; k < w.routeP.length; k++) {
+        const b = w.routeP[k], fx = front[0].s.x;
+        if (fx < b.x0 - 90 || fx > b.x1 + 20) continue;
+        let m = reach[k];
+        for (const n of front) { const d = n.s.p2 ? Math.min(boxGap(n.s, b), boxGap({ x: n.s.x, y: n.s.p2.y }, b)) : boxGap(n.s, b); if (d < m) m = d; if (m === 0) break; }
+        for (const g of w.routeGroup[k]) if (m < reach[g]) { reach[g] = m; near.push(g, m); }
+      }
+      const met = after ? after.ticks[t - after.t0] : null;
+      if (met) for (let q = 0; q < met.near.length; q += 2) if (met.near[q + 1] < reach[met.near[q]]) reach[met.near[q]] = met.near[q + 1];
+      if (opts.onCheckpoint && Date.now() >= ckAt && front.length) {
+        ckAt = Date.now() + CK;
+        const b = front.reduce((m, n) => (better(n, m) ? n : m));
+        opts.onCheckpoint(eventsOf(b), clone(b.s), b.held);
+      }
+      const tk0 = SS ? now() : 0, tc = SS && front[0] ? colOf(front[0].s) : 0;
+      const next = new Map(); SWEEPSTATS.ticks++; if (front[0]) SWEEPSTATS.ticksByMode[front[0].s.mode] = (SWEEPSTATS.ticksByMode[front[0].s.mode] || 0) + 1; if (front.length > SWEEPSTATS.maxFront) SWEEPSTATS.maxFront = front.length;
+      for (const n of front) {
+        const split = t % (ZK ? ZK(n.s) : K) === 0, was = n.held, was0 = n.s, mode0 = was0.mode, x0 = was0.x;
+        for (let c = split ? 0 : 1; c < 2; c++) {   // a line that splits: the button up on a copy, then down on the line itself
+          const held = split ? c === 1 : was, press = held && !was;
+          // turned gameplay looks at the state before the step too (skipsTurned), so there every step is a copy
+          const node = c === 0 ? copyNode(n) : n, st = c === 1 && rotL ? (node.s = clone(was0)) : node.s;
+          step(w, st, { press, held }); SWEEPSTATS.steps++; SWEEPSTATS.byMode[mode0] = (SWEEPSTATS.byMode[mode0] || 0) + 1; { const B = SWEEPSTATS.byCol; if (B) { const q = Math.max(0, Math.floor((rotL ? progressX(was0) : x0) / 30)); B[q] = (B[q] || 0) + 1; } }
+          if (SS && SS.pass > 1) SS.retryByCol[tc] = (SS.retryByCol[tc] || 0) + 1;
+          if (st.dead) { if (SS) { SS.deadByCol[tc] = (SS.deadByCol[tc] || 0) + 1; SS.wDeadByCol[tc] = (SS.wDeadByCol[tc] || 0) + (held === was ? node.ln : 0) + 1; } if (!far || progressX(st) > progressX(far.s)) far = { s: st, ev: evAt(node, held, was, t) }; continue; }
+          // opts.keep(state): a corridor (lib/solvetools.js solveIn): a state outside it is dropped (counted as the furthest
+          // "left the corridor" when nothing else gets further)
+          if (opts.keep && !opts.keep(st)) { if (!far || progressX(st) > progressX(far.s)) far = { s: Object.assign(st, { why: "left the corridor" }), ev: evAt(node, held, was, t) }; continue; }
+          node.ln = held === was ? node.ln + 1 : 1;   // steps since this line split off (wasted work when it ends)
+          node.ev = evAt(node, held, was, t); node.held = held; if (press) node.cost++;
+          // in dual both players count: player 2 sliding a wall was free before, so Hexagon Force's sweep kept a route
+          // whose player 2 slid the diamond at block 443 into the same lane as player 1 (dead at 458) over the one that
+          // passes (PHYSICS.md "Dual"; GDLM_DUALHUG=0 = the old player-1-only rank)
+          if (route) { if (rotL) Object.assign(node, skipsTurned(w, { s: was0, sp: node.sp, so: node.so, skippedAt: node.skippedAt }, st)); else skips(node, st); node.hg += hug(st) + (st.p2 && DUALHUG ? hug({ ...st.p2, x: st.x }) : 0); }
+          // opts.strict: a route that skips a portal is out (to find where the intended route dies)
+          if ((strict || opts.strict) && node.sp > 0) {
+            const sk = node.skippedAt;
+            if (log) { if (log.t0 < 0) { log.t0 = t; log.reach = reach.slice(); } log.seeds.push({ t, n: node }); }
+            if (!far || progressX(st) > progressX(far.s)) far = { s: Object.assign(clone(st), { why: "skipped a portal", killer: sk ? sk.o : null, skipped: sk ? sk.d.name + " at x " + Math.round((sk.x0 + sk.x1) / 2) + (rotL ? " y " + Math.round((sk.y0 + sk.y1) / 2) : "") : "a portal" }), ev: node.ev };
+            continue;
+          }
+          if (st.done) { if (!won || better(node, won)) won = node; continue; }
+          // opts.goal(state, held): this state rejoins a known route (lib/incsolve.js: the old route's exact
+          // state at this tick), so the search ends here as won; the result's goalTick says where
+          if (opts.goal && opts.goal(st, held)) { node.goal = st.tick; if (!won || better(node, won)) won = node; continue; }
+          const k = fkey(st, held), old = next.get(k);
+          if (SS && old) SS.mergeByCol[tc] = (SS.mergeByCol[tc] || 0) + 1;
+          if (!old || better(node, old)) next.set(k, node);
+          if (SS && old) SS.wMergeByCol[tc] = (SS.wMergeByCol[tc] || 0) + (next.get(k) === node ? old.ln : node.ln);
+        }
+      }
+      if (after) {
+        for (; si < after.seeds.length && after.seeds[si].t === t; si++) { const n = copyNode(after.seeds[si].n), k = fkey(n.s, n.held), old = next.get(k); if (!old || better(n, old)) next.set(k, n); }
+        if (met) for (const k of met.keys) next.delete(k);
+      }
+      front = [...next.values()]; const nf = front.length;
+      const rec = log && log.t0 >= 0 ? { keys: [...next.keys()], near, fly: 0, n: nf } : null;
+      if (rec) { log.ticks.push(rec); if ((log.keys += nf) > LOGKEYS) log = null; }
+      if (ENV.GDLM_SWEEPMEM && t % +ENV.GDLM_SWEEPMEM === 0 && front[0]) console.log("sweepmem", t, front.length, typeof process !== "undefined" ? Math.round(process.memoryUsage().heapUsed / 1e6) + "MB" : "",
+        Object.entries(front[0].s).map(([k, v]) => [k, v && typeof v === "object" ? (() => { try { return require("v8").serialize(v).length; } catch (e) { return -1; } })() : 0]).filter(e => e[1] > 300).sort((a, b) => b[1] - a[1]).slice(0, 8).join(" "));
+      if (DUALMIRROR && front.length > DUALMIRROR && front[0].s.p2 && FLY[front[0].s.mode] && FLY[front[0].s.p2.mode]) {
+        for (const n of front) n._ae = Math.round(alignErr(n.s) / 5);
+        front.sort((a, b) => a._ae - b._ae || (better(a, b) ? -1 : better(b, a) ? 1 : 0));
+        if (SS) for (let i = DUALMIRROR; i < front.length; i++) SS.wCutByCol[tc] = (SS.wCutByCol[tc] || 0) + front[i].ln;
+        front.length = DUALMIRROR; log = null;
+      }
+      // opts.flyCap: in ship / wave / swing / UFO (Evgeni 2026-11-29: "it's so free ... reduce the flying into a cube game")
+      // keep only the flyCap best flying states (fewest skips, furthest from the walls, fewest presses: the calmest
+      // corridor) outside the fine zones; a run that dies gets a zone there, where the front is whole again
+      const FCN = met ? Math.max(0, FC - met.fly) : FC;   // flyers this pass may keep: the cap less those of the search before
+      if (FC && (rec || front.length > FCN)) {
+        const fl = [], rest = [];
+        // not in duals: their two flyers need the aligned states the cap would cut (DUALALIGN)
+        for (const n of front) ((FLY[n.s.mode] || n.s.mode === "wave") && !n.s.p2 && !(opts.zones && inZone(n.s)) && !(FCR && (n.s._clr || 0) < FCR) && !(opts.aim && tightAt(n.s)) ? fl : rest).push(n);
+        if (rec) rec.fly = Math.min(FC, fl.length);
+        if (fl.length > FCN) {
+          // ranked by skips, then room to the nearest wall now (the middle of the corridor), then presses
+          if (opts.aim) for (const n of fl) n._aim = aimV(n.s);
+          fl.sort((a, b) => a.sp - b.sp || (opts.aim === "dead" ? (a._aim >= 1e9) - (b._aim >= 1e9) : opts.aim ? a._aim - b._aim : 0) || (b.s._clr || 0) - (a.s._clr || 0) || a.cost - b.cost);
+          if (SS) for (let i = FCN; i < fl.length; i++) SS.wCutByCol[tc] = (SS.wCutByCol[tc] || 0) + fl[i].ln;
+          fl.length = FCN; front = rest.concat(fl); }
+      }
+      if (front.length > CAP) { log = null;
+        front.sort((a, b) => better(a, b) ? -1 : better(b, a) ? 1 : 0);
+        // Evgeni (2026-11-29): "the point of some duals (anything that flies) is that usually we need to reset both sides on
+        // ground/roof, to create the full symmetry; otherwise if they are not aligned sometimes its just impossible". A
+        // reset (both pushed to the band's floor / roof) ranks no better than drifting on, so the cut dropped it. In a
+        // flying dual a share of the front is kept for the best-aligned states (mirror or same-side error, alignErr).
+        if (DUALALIGN && front[0].s.p2 && FLY[front[0].s.mode] && FLY[front[0].s.p2.mode]) {
+          const keep = Math.floor(CAP * 0.8), rest = front.slice(keep);
+          rest.sort((a, b) => alignErr(a.s) - alignErr(b.s));
+          if (SS) for (let i = CAP - keep; i < rest.length; i++) SS.wCutByCol[tc] = (SS.wCutByCol[tc] || 0) + rest[i].ln;
+          front = front.slice(0, keep).concat(rest.slice(0, CAP - keep));
+        } else if (CAP_SPREAD && FLY[front[0].s.mode]) {
+          // a flying front keeps its heights (2026-12-03, Heaven And Hell: the way out of the level is a one-block hole at the
+          // top of the end wall, reached by climbing 300 units early; the ranked cut kept only the low, calm states and every
+          // one of them hit the wall, while a coarse search over all heights (tools/envelope.js) flew through). 70% of the cap
+          // by rank, the rest the best state of each 10-unit height not yet kept. GDLM_CAPSPREAD=0 = the ranked cut alone.
+          // the rest goes round the 10-unit heights in turn (best ranked first in each), so a narrow lane far from the
+          // ranked states keeps a few dozen of its own (one per height was not enough: they need the right speed too)
+          const keep = Math.floor(CAP * 0.7), kept = front.slice(0, keep), byH = new Map();
+          for (let i = keep; i < front.length; i++) { const k = Math.round(front[i].s.y / 10); if (!byH.has(k)) byH.set(k, []); byH.get(k).push(front[i]); }
+          const lanes = [...byH.values()];
+          for (let r = 0; kept.length < CAP; r++) { let any = false; for (const l of lanes) if (r < l.length && kept.length < CAP) { kept.push(l[r]); any = true; } if (!any) break; }
+          if (SS) SS.wCutByCol[tc] = (SS.wCutByCol[tc] || 0) + front.length - kept.length;
+          front = kept;
+        } else { if (SS) for (let i = CAP; i < front.length; i++) SS.wCutByCol[tc] = (SS.wCutByCol[tc] || 0) + front[i].ln; front.length = CAP; }
+      }
+      if (SS) { if (front.length < nf) SS.cutByCol[tc] = (SS.cutByCol[tc] || 0) + nf - front.length; SS.ticksByCol[tc] = (SS.ticksByCol[tc] || 0) + 1; SS.msByCol[tc] = (SS.msByCol[tc] || 0) + now() - tk0; }
+      if (front.length && SWEEPSTATS.frontByCol) { const c = Math.max(0, Math.floor((rotL ? progressX(front[0].s) : front[0].s.x) / 30)), F = SWEEPSTATS.frontByCol; if (!(F[c] >= front.length)) F[c] = front.length; }
+      if (opts.trace) opts.trace(t, front);   // debugging (tools/stuck.js --trace): the front after each tick
+      if (rec) rec.n = front.length;
+      peak = Math.max(peak, front.length + (met ? met.n : 0));
+    }
+    if (!won) {
+      const tr = far ? eventsOf(far) : [];
+      const fail = { ok: false, clicks: [], trail: tr, dieAt: far && far.s, why: far && far.s.why, killer: far && far.s.killer, skipped: far && far.s.skipped, peak, sweep: true, timeout: timedOut || undefined };
+      Object.defineProperty(fail, "_reach", { value: reach });   // for the trap check (solveSweep): did any state touch it
+      if (log) Object.defineProperty(fail, "_log", { value: log });
+      return fail;
+    }
+    const events = eventsOf(won);
+    // label each press with what it did, from a replay
+    let path;
+    if (!opts.start) path = run(w, events).path;
+    else { // replay from the start state; path[t] by absolute tick
+      path = []; const st = clone(s0), evm = new Map(events.map(e => [e.tick, e.type])); let h = held0;
+      path[st.tick] = clone(st);
+      while (!st.dead && !st.done && st.tick < maxTicks && !(won.goal != null && st.tick >= won.goal)) { const e = evm.get(st.tick); const press = e === "press";
+        if (e) h = press; step(w, st, { press, held: h }); path[st.tick] = clone(st); }
+    }
+    const clicks = events.map(e => ({ type: e.type, tick: e.tick, lo: e.tick, hi: e.tick, ms: 0, x: path[e.tick].x,
+      act: e.type === "press" ? (path[Math.min(e.tick + 1, path.length - 1)].act || "hold") : "release" }));
+    // portals every route could reach and this one passed untaken: stuck there (the user's no-skip rule; under strict)
+    let excused = [];
+    if (strict) { const far = new Set(w.routeP.filter((b, k) => reach[k] > REACH).map(b => b.i)); excused = [...far];
+      const sk = skipCheck(w, path, events, far); if (sk) return Object.assign(sk, { peak, sweep: true }); }
+    const outOfReach = route && !rotL ? w.routeP.filter((b, k) => reach[k] > REACH && b.x1 < (path[path.length - 1] || {}).x).map(b => b.d.name + " at x " + Math.round((b.x0 + b.x1) / 2) + " y " + Math.round((b.y0 + b.y1) / 2)) : [];
+    const res = { ok: true, clicks, events, peak, sweep: true, goalTick: won.goal, skipped: route ? { portals: won.sp, orbs: won.so } : undefined, outOfReach,
+      excused };   // object indices of the portals the no-skip check let pass: a saved route is replayed with the same list (difficulty_solve.js clearsLean)
+    Object.defineProperty(res, "_path", { value: path, enumerable: false });   // for the trap check (solveSweep)
+    return res;
+  }
+
+  // a portal that would change nothing for this player (a ship portal while a ship, a speed portal at that
+  // speed, a gravity portal pointing the way gravity already points, the size it already is) is not a
+  // requirement: passing it untouched is no secret way (Stereo Madness's second ship portal inside a ship)
+  const usedIn = (st, i) => st.used.includes(i) || !!(st.p2 && st.p2.used.includes(i));
+  // ---- the no-skip rule in a level that turns its gameplay (2900) ----
+  // x is not "how far" there (frameWorld), so a portal counts as passed on the tick the player crosses it IN ITS FRAME
+  // -- its right edge 15 behind the player -- while within TURN_NEAR units of it across the travel (the stand-in for the
+  // sweep's reach test: a portal far above or below the route at that x belongs to another stretch of the level).
+  const TURN_NEAR = 150, PORTALK = { mode: 1, gravity: 1, speed: 1, size: 1, teleport: 1, dual: 1 };
+  function routeIndex(w) {
+    if (!w.routeP) {
+      const by = kinds => w.items.filter(b => kinds.includes(b.kind)).sort((a, b) => a.x1 - b.x1);
+      w.routeP = by(["mode", "gravity", "speed", "size", "teleport", "dual"]); w.routeO = by(["orb", "pad"]);
+      const eff = b => b.kind + ":" + (b.d.mode || "") + ":" + (b.d.grav != null ? b.d.grav : "") + ":" + (b.d.speed != null ? b.d.speed : b.d.name);
+      const P = w.routeP, cx = b => (b.x0 + b.x1) / 2, cy = b => (b.y0 + b.y1) / 2;
+      w.routeGroup = forkGroups(w, P, stackGroups(P, eff, (b, c) => Math.abs(cx(c) - cx(b)) < 30 && Math.abs(cy(c) - cy(b)) < 300));
+    }
+    if (!w.routeK) { w.routeK = new Map(); w.routeP.forEach((b, k) => w.routeK.set(b.i, k)); }
+    return w;
+  }
+  // the portals (and orbs / pads) the player crossed from state a to state b (same frame), as base-world items
+  function crossedTurned(w, a, b) {
+    if (!a) return [];
+    // a turn (2900) between a and b: the portals stacked at the turn spot in the old frame -- overlapping the player's
+    // column there and within TURN_NEAR across -- count as passed at the turn (Dash x 6735: cube, mini, gravity, 0.5x
+    // and the 2900 in one corridor; a route 130 below the corridor turned up there with none of them, 2026-11-25)
+    if ((a.hd || 0) !== (b.hd || 0)) {
+      const fa = fwOf(w, a), out = [];
+      for (const o of near(fa, a.x)) {
+        if (!PORTALK[o.kind]) continue;
+        if (o.x0 > a.x + 30 || o.x1 < a.x - 15) continue;
+        if (Math.abs((o.y0 + o.y1) / 2 - a.y) > TURN_NEAR) continue;
+        out.push(o);
+      }
+      return out;
+    }
+    const fw = fwOf(w, b), out = [];
+    for (const o of near(fw, b.x)) {
+      if (!(PORTALK[o.kind] || o.kind === "orb" || o.kind === "pad")) continue;
+      if (!(o.x1 < b.x - 15 && o.x1 >= a.x - 15)) continue;
+      if (Math.abs((o.y0 + o.y1) / 2 - b.y) > TURN_NEAR) continue;
+      out.push(o);
+    }
+    return out;
+  }
+  function skipsTurned(w, n, st) {
+    routeIndex(w);
+    let { sp, so } = n, skippedAt = n.skippedAt || null;
+    for (const o of crossedTurned(w, n.s, st)) {
+      if (!PORTALK[o.kind]) { if (!usedIn(st, o.i)) so++; continue; }
+      const k = w.routeK.get(o.i);
+      if (k === undefined || noEffect(o, st)) continue;
+      if (w.routeGroup[k].some(g => usedIn(st, w.routeP[g].i))) continue;
+      sp++; skippedAt = w.routeP[k];
+    }
+    return { pi: 0, oi: 0, sp, so, skippedAt, ci: 0, ne: null };
+  }
+  function skipCheckTurned(w, path, events, ignore) {
+    routeIndex(w);
+    const ps0 = path.filter(Boolean), usedAll = new Set();
+    for (const p of ps0) for (const i of p.used) usedAll.add(i);
+    for (let t = 1; t < ps0.length; t++) for (const o of crossedTurned(w, ps0[t - 1], ps0[t])) {
+      if (!PORTALK[o.kind]) continue;
+      const k = w.routeK.get(o.i);
+      if (k === undefined || usedAll.has(o.i) || (ignore && ignore.has(o.i)) || noEffect(o, ps0[t])) continue;
+      if (w.routeGroup[k].some(g => usedAll.has(w.routeP[g].i))) continue;
+      const b = w.routeP[k], at = ps0[t];
+      return { ok: false, clicks: [], trail: events.filter(e => e.tick <= at.tick), dieAt: at, why: "skipped a portal", killer: b.o,
+               skipped: b.d.name + " at x " + Math.round((b.x0 + b.x1) / 2) + " y " + Math.round((b.y0 + b.y1) / 2) };
+    }
+    return null;
+  }
+
+  // A portal shut in by still hazards and blocks: at every spot where the player's box touches it he is dead, so nobody can
+  // take it and it is no requirement of the route (a picture of a portal: Honeycrisp's sideways ball portals under the
+  // floor's spike row and over the roof's, 2026-12-25: they lay within REACH of the ship, so the whole search ended there
+  // as "skipped"). Only portals and hazards no trigger can move. GDLM_FENCED=0 = every portal near the play counts.
+  const FENCED = ENV.GDLM_FENCED !== "0";
+  function fenced(w, b, st) {
+    if (!FENCED || b.groups && b.groups.length || b.o.rot % 90) return false;
+    // (a flying player's centre also stays inside his band)
+    const h = st && st.mini ? 9 : 15, lo = Math.max(h, st && isFinite(st.floorY) ? st.floorY + h : h), hi = st && isFinite(st.ceilY) ? st.ceilY - h : Infinity;
+    const all = w._fence || (w._fence = new Map()), c = all.get(b) || new Map(), key = h + "/" + lo + "/" + hi; if (c.has(key)) return c.get(key);
+    all.set(b, c);
+    const inn = 4.5, still = near(w, b.x0).concat(near(w, b.x1)).filter(q => (q.kind === "hazard" && !q.r || q.kind === "solid" && !q.oneway) && !(q.groups && q.groups.length) && !(q.o.rot % 90));
+    let out = still.length > 0;
+    for (let x = b.x0 - h + 0.5; out && x < b.x1 + h; x += 2) for (let y = Math.max(lo, b.y0 - h + 0.5); y < b.y1 + h && y <= hi; y += 2)
+      if (!still.some(q => { const m = q.kind === "solid" ? inn : h; return x + m > q.x0 && x - m < q.x1 && y + m > q.y0 && y - m < q.y1; })) { out = false; break; }
+    c.set(key, out); return out;
+  }
+
+  function noEffect(b, st, w) {
+    if (b.trap) return true;   // a trap portal (TRAPS)
+    if (w && fenced(w, b, st)) return true;
+    if (!st) return false;
+    // switched off by a toggle as the run goes by: nothing there to take (the start lane of a level with lives: a respawn
+    // teleport per checkpoint, each off until its checkpoint is reached; TowerOfSkill and Hellgate with lives, 2026-12-23)
+    if (st.off && b.groups && b.groups.some(g => st.off[g])) return true;
+    if (b.kind === "mode") return b.d.mode === st.mode;
+    if (b.kind === "speed") return b.d.speed === st.sp;
+    if (b.kind === "gravity") return b.d.grav !== 0 && b.d.grav === st.grav;
+    if (b.kind === "size") return !!b.d.mini === !!st.mini;
+    if (b.kind === "dual") return !!b.d.dual === !!st.p2;
+    return false;
+  }
+
+  // The user's no-skip rule on a finished route (path by tick): a portal group passed with none of it taken
+  // (PHYSICS.md "No secret ways"). Returns a stuck result, or null when the route is clean. Orbs, pads and dash
+  // orbs are NOT requirements (the user, 2026-11-24: "skipping an orb or a dash is not bad, sometimes they are
+  // actually fake and should be avoided. Unlike portals or whole paths"); opts.orbs: true also reports an orb/pad
+  // the player's box came within NEARBY units of and left unused (a warning for level design, not a failure).
+  // ignore: object indices that are not requirements (portals the sweep found out of reach); without it every
+  // portal the route passes untaken counts (solveAny then hands the level to the sweep, which knows reach)
+  function skipCheck(w, path, events, ignore, opts) {
+    if (w.trig && w.trig.queue && w.trig.queue.rots.length) return skipCheckTurned(w, path, events, ignore);
+    const by = kinds => w.items.filter(b => kinds.includes(b.kind)).sort((a, b) => a.x1 - b.x1);
+    const P = by(["mode", "gravity", "speed", "size", "teleport", "dual"]), O = by(["orb", "pad"]);
+    // step() keeps s.used to objects near the player, so what a run fired is the union over its whole path
+    // (difficulty session, 2026-11-23: end.used alone had lost almost every portal and orb)
+    const ps0 = path.filter(Boolean), end = ps0[ps0.length - 1], usedAll = new Set();
+    for (const p of ps0) { for (const i of p.used) usedAll.add(i); if (p.p2) for (const i of p.p2.used) usedAll.add(i); }
+    const stuck = (b, why) => { const at = ps0.find(p => p.x >= (b.x0 + b.x1) / 2) || end;
+      return { ok: false, clicks: [], trail: events.filter(e => e.tick <= at.tick), dieAt: at, why, killer: b.o, skipped: b.d.name + " at x " + Math.round((b.x0 + b.x1) / 2) }; };
+    const eff = b => b.kind + ":" + (b.d.mode || "") + ":" + (b.d.grav != null ? b.d.grav : "") + ":" + (b.d.speed != null ? b.d.speed : b.d.name), cx = b => (b.x0 + b.x1) / 2;
+    const SG = forkGroups(w, P, stackGroups(P, eff, (b, c) => Math.abs(cx(c) - cx(b)) < 30));
+    for (let k = 0; k < P.length; k++) { const b = P[k];
+      if (!end || end.x < b.x1 + 15 || usedAll.has(b.i) || (ignore && ignore.has(b.i))) continue;
+      if (SG[k].some(m => P[m] !== b && usedAll.has(P[m].i))) continue;
+      if (noEffect(b, ps0.find(p => p.x >= cx(b)), w)) continue;
+      return stuck(b, "skipped a portal");
+    }
+    if (!(opts && opts.orbs)) return null;
+    const NEARBY = 15, h = 15;
+    for (const b of O) {
+      if (usedAll.has(b.i)) continue;
+      const close = ps0.some(p => p.x >= b.x0 - 30 && p.x <= b.x1 + 30 && p.x + h > b.x0 - NEARBY && p.x - h < b.x1 + NEARBY && p.y + h > b.y0 - NEARBY && p.y - h < b.y1 + NEARBY);
+      if (close && !decoy(w, ps0, b)) return stuck(b, "skipped an orb/pad");
+    }
+    return null;
+  }
+
+  // A decoy orb or pad: taking it kills, whatever you press after (Hexagon Force's yellow orb at block 553.7 sends
+  // the cube into the ceiling spikes, every way; the routes through take 551.5 -> 556.0 or 558.4 instead). The level
+  // does not "clearly mean you to take" it, so passing it is no secret way. Checked by an exhaustive held/not-held
+  // search from a block before it: decoy when no state that took it gets DECOY_PAST units past it. Runs only for an
+  // orb the route left unused beside it (rare), ~1k states over ~100 ticks.
+  const DECOY_PAST = 90;
+  function decoy(w, ps0, b) {
+    const i0 = ps0.findIndex(p => p.x >= b.x0 - 45);
+    if (i0 < 0) return false;
+    const start = ps0[Math.max(0, i0 - 1)], goal = b.x1 + DECOY_PAST;
+    let front = [{ s: clone(start), h: false, took: false }], n = 0;
+    while (front.length && n++ < 2000) {
+      const nx = new Map();
+      for (const f of front) for (const h of [false, true]) {
+        const r = step(w, clone(f.s), { press: h && !f.h, held: h });
+        if (r.dead) continue;
+        const took = f.took || usedIn(r, b.i);
+        if (took && r.x >= goal) return false;            // a way on after taking it: a real requirement
+        if (!took && r.x > b.x1 + 30) continue;           // past it untaken: no longer a candidate
+        const key = [Math.round(r.y * 2), Math.round(r.vy * 4), r.grav, r.mode, h ? 1 : 0, h && r.hDead ? 1 : 0, r.grounded ? 1 : 0, took ? 1 : 0].join(",");
+        if (!nx.has(key)) nx.set(key, { s: r, h, took });
+      }
+      front = [...nx.values()];
+      if (front.length > 20000) return false;             // too big to tell: keep the requirement
+    }
+    return true;
+  }
+
+  // Cube-only levels use the exact solver (it also gives timing windows); anything else, or a
+  // level too big for it, uses the sweep.
+  function solveAny(w, opts) {
+    ENV = envSnap();
+    const modes = w.hasDual || w.items.some(b => b.kind === "mode" && b.d.mode !== "cube");
+    // opts.coarse (layoutcheck, the bench): straight to the coarse sweep -- the exact solver's route needs every click's
+    // window replayed tick by tick (firmUp) and a skip check, ~8 s of a 9.5 s staircase piece where the coarse sweep alone
+    // takes 0.5 s (tools/solvebench.js, PERF.md "The cloud bench"); the natural plan re-times the presses after anyway
+    if (!modes && !(opts && opts.coarse)) {
+      // the exact solver only counts presses: its route may skip a portal or orb (a secret way); then the
+      // ranked sweep, which takes them when any route can, decides
+      try { const r = solve(w, Object.assign({ maxStates: 3000000 }, opts));
+        if (r.ok && firmUp(w, r) && ((opts && opts.allowSkips) || !skipCheck(w, run(w, r.events).path, r.events))) return r; } catch (e) { /* too big: sweep */ }
+    }
+    if (opts && (opts.coarse !== undefined || opts.every || opts.start || opts.goal)) return solveSweep(w, opts);
+    // a level that answers presses and hits (listeners: a fight) keeps a front per monster state, so every frame's search
+    // takes minutes where every tenth frame's takes a second (a boss with 5 lives: 0.5 s against over 5 min, 2026-12-24)
+    if (w.trig && w.trig.listen) return solveSweep(w, Object.assign({}, opts, { coarse: true }));
+    // every frame first (its route has the fewest presses). It keeps one run of many near twins, so it can lose the one that
+    // fits a tight gap: GDLM 76, a UFO gap at block 136, where every tenth frame gets through. So a second look when it dies
+    const r = solveSweep(w, opts);
+    if (r.ok || r.timeout) return r;
+    const c = solveSweep(w, Object.assign({}, opts, { coarse: true, noFallback: true }));
+    return c.ok ? c : r;
+  }
+
+  // solve() merges near-twin states (y to 0.5, vy to 0.25) to stay fast, so a click's window can
+  // hold ticks that only a twin survives (the difficulty session's triple spike + orb: window
+  // 429-450, real 440-450, the picked 439 died). Replay every tick of every window with the rest
+  // of the plan; keep the run of ticks that really clear, the click in its middle. False if a
+  // click has none (then solveAny falls back to the sweep, an exact replay).
+  function firmUp(w, r) {
+    const ev = r.events;
+    const clears = list => { const q = run(w, list); return q.done || (!q.dead && q.end && q.end.x >= w.endX); };
+    for (const c of r.clicks) {
+      const i = ev.findIndex(e => e.tick === c.tick && e.type === c.type);
+      if (i < 0) continue;
+      const auto = c.type === "press" && ev[i + 1] && ev[i + 1].type === "release" && ev[i + 1].tick === c.tick + 1 ? i + 1 : -1;
+      const prevT = i > 0 ? ev[i - 1].tick : -1, nextT = ev[(auto > 0 ? auto : i) + 1] ? ev[(auto > 0 ? auto : i) + 1].tick : Infinity;
+      const ok = [];
+      for (let t = Math.max(c.lo, prevT + 1); t <= c.hi && t + (auto > 0 ? 1 : 0) < nextT; t++) {
+        const list = ev.map(e => Object.assign({}, e));
+        list[i].tick = t; if (auto > 0) list[auto].tick = t + 1;
+        if (clears(list)) ok.push(t);
+      }
+      if (!ok.length) return false;
+      // the run of good ticks holding the pick, else the longest
+      const runs = []; ok.forEach(t => { const l = runs[runs.length - 1]; if (l && l[1] === t - 1) l[1] = t; else runs.push([t, t]); });
+      const best = runs.find(([a, b]) => a <= c.tick && c.tick <= b) || runs.reduce((m, x) => (x[1] - x[0] > m[1] - m[0] ? x : m));
+      const t = Math.floor((best[0] + best[1]) / 2);
+      c.lo = best[0]; c.hi = best[1]; c.ms = Math.round((best[1] - best[0] + 1) / C.TPS * 1000);
+      ev[i].tick = t; if (auto > 0) ev[auto].tick = t + 1; c.tick = t;
+    }
+    return clears(ev);
+  }
+
+  // the rest of a level from a given state (e.g. after a hand-made stretch): events have absolute ticks
+  const solveFrom = (w, state, opts) => solveSweep(w, Object.assign({}, opts, { start: state }));
+
+  Object.assign(GD, { PHYS: C, SPEEDS, ROT_LAG, orbTouch, makeWorld, pieceWorld, playWorld, frameWorld, worldXY, progressX, maxTicksOf, startState, cloneState: clone, firedAll, STATE_REFS, step, run, solve, solveSweep, SWEEPSTATS, aimTable, solveAny, solveFrom, posedObjects, randPick, skipCheck, fenced, coinList, coinCount });
+})(typeof module !== "undefined" ? module.exports : (window.GD = window.GD || {}));

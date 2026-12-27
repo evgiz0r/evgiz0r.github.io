@@ -1,2 +1,199 @@
 <!DOCTYPE html>
-<html lang="en"><meta charset="utf-8"><meta name="robots" content="noindex"><title>Nothing here yet</title><p>Nothing here yet.</p></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Evgeni Bourd’s workshop</title>
+<meta name="claude:search" content="A personal page drawn as a workshop you can click around, for Evgeni Bourd, a software engineer and architect who builds and manages AI systems. Benches: an engineering workflow chart for chip design software (language, reader, solver, runner, coverage, traces, failures); a Geometry Dash solver and workbench; a workbench of tools that help an AI compose chess problems with a person; and 3D-printed mazes, a marble calculator and a gear coaster. Yellow illustrated room. Also called a portfolio, branding page or personal site.">
+<meta name="description" content="Evgeni Bourd builds and manages AI systems that do things. A software engineer and architect’s workshop: come in and try what’s on the benches."><meta property="og:title" content="Evgeni Bourd: building and managing AI systems"><meta property="og:description" content="A software engineer and architect’s workshop. Come in and try what’s on the benches.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffc62e'/%3E%3Cpath d='M5 18h22v4H5zM8 22h3v6H8zM21 22h3v6h-3z' fill='%232a1b3d'/%3E%3Cpath d='M8 18l5-9 5 9z' fill='%232b50e0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600&family=Gabarito:wght@600;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero" id="room">
+  <div class="intro">
+    <img class="portrait" src="evgeni.jpg" width="480" height="600" alt="Evgeni Bourd">
+    <div><h1>Evgeni Bourd</h1>
+    <p class="lead">I build and manage AI systems that do things.</p><p>I’m a software engineer and architect. This is my workshop, with what I’ve made on the benches. Pick one, or poke at what’s lying around.</p></div>
+    <nav aria-label="Benches"><a href="#engineering">Engineering</a><a href="#geometry-dash">Geometry Dash</a><a href="#chess">Chess problems</a><a href="#prints">3D prints</a><a class="out" href="https://github.com/evgiz0r">GitHub</a><a class="out" href="https://www.youtube.com/@evgiz0r">YouTube</a><button type="button" class="out" id="discord" title="Copy my Discord name" aria-live="polite">Discord: genossan</button></nav>
+  </div>
+  <div class="scenebox" id="scenebox" tabindex="-1">
+  <svg id="scene" viewBox="0 0 1600 640" preserveAspectRatio="xMidYMax meet" role="group" aria-label="A drawn workshop with an engineering cabinet, a Geometry Dash bench, a chess bench and a shelf of 3D prints">
+    <defs>
+      <pattern id="holes" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="11" cy="11" r="2.200" fill="var(--hole)"/></pattern>
+      <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff6cf" stop-opacity=".75"/><stop offset="1" stop-color="#fff6cf" stop-opacity="0"/></linearGradient>
+      <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b2a63"/><stop offset="1" stop-color="#a5497f"/></linearGradient>
+      <clipPath id="scr"><rect x="222" y="196" width="296" height="168" rx="4"/></clipPath>
+    </defs>
+    <rect x="-2000" y="560" width="5600" height="80" fill="var(--floor)"/><rect x="-2000" y="560" width="5600" height="7" fill="var(--floor2)"/>
+    <path d="M-2000 602h5600M180 567v35M520 602v38M820 567v35M1130 602v38M1420 567v35" stroke="var(--floor2)" stroke-width="3"/>
+<g transform="translate(-1282 0)">
+    <!-- engineering cabinet -->
+    <a class="station" href="#engineering" data-box="-40 30 400 540"><title>Go to the engineering bench</title>
+      <rect x="1306" y="50" width="250" height="150" rx="6" fill="var(--shade)"/><rect x="1300" y="42" width="250" height="150" rx="6" fill="var(--blue)" stroke="var(--wood2)" stroke-width="8"/>
+      <g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M1358 117h14M1414 117h14M1470 117l18-38M1470 117h18M1470 117l18 38"/><rect x="1322" y="100" width="36" height="34" rx="4"/><rect x="1376" y="100" width="36" height="34" rx="4"/><rect x="1432" y="100" width="36" height="34" rx="4"/></g><g fill="var(--yellow)"><rect x="1490" y="66" width="38" height="24" rx="4"/><rect x="1490" y="105" width="38" height="24" rx="4"/><rect x="1490" y="144" width="38" height="24" rx="4"/></g>
+      <ellipse cx="1422" cy="566" rx="122" ry="11" fill="var(--shade)"/>
+      <rect x="1316" y="286" width="212" height="276" rx="7" fill="var(--blue)"/><path d="M1492 286h29a7 7 0 0 1 7 7v262a7 7 0 0 1-7 7h-29z" fill="#000" opacity=".16"/>
+      <g fill="none" stroke="#fff" stroke-width="4" opacity=".9"><rect x="1332" y="302" width="180" height="74" rx="4"/><rect x="1332" y="388" width="180" height="74" rx="4"/><rect x="1332" y="474" width="180" height="74" rx="4"/></g>
+      <path d="M1398 354h48M1398 440h48M1398 526h48" stroke="var(--yellow)" stroke-width="9" stroke-linecap="round"/>
+      <text x="1422" y="336" class="inv">Engineering</text>
+      <circle cx="1486" cy="430" r="7" fill="var(--yellow)"/>
+    </a>
+    <g class="toy" data-toy="hop"><title>Coffee</title><g class="hopper"><path d="M1352 246h44v40h-44z" fill="var(--paper)"/><path d="M1396 254c18-2 18 24 0 22" fill="none" stroke="var(--paper)" stroke-width="6"/><path d="M1364 238c-6-8 6-12 0-20M1382 238c-6-8 6-12 0-20" stroke="var(--ink)" stroke-width="3" fill="none" opacity=".5"/></g></g>
+</g>
+<g transform="translate(250 0)">
+    <!-- the cable that joins the benches -->
+    <path d="M520 330c70 0 60-190 130-190h160c60 0 60 40 60 90v170" fill="none" stroke="var(--blue)" stroke-width="9" stroke-linecap="round"/>
+    <circle class="pulse" r="8" fill="#fff"/>
+
+    <!-- pegboard -->
+    <g transform="translate(600 170)">
+      <rect x="6" y="8" width="240" height="190" rx="8" fill="var(--shade)"/><rect width="240" height="190" rx="8" fill="var(--peg)"/><rect width="240" height="190" rx="8" fill="url(#holes)"/>
+      <g class="toy" data-toy="swing"><title>Hammer</title><g class="hang" style="transform-origin:45px 30px"><rect x="39" y="38" width="12" height="104" rx="5" fill="var(--wood)"/><path d="M18 26h44l10 10-10 8H18z" fill="var(--ink)"/></g></g>
+      <g class="toy" data-toy="swing"><title>Set square</title><g class="hang" style="transform-origin:112px 28px"><path fill-rule="evenodd" d="M92 28v112h92zM106 74l38 52h-38z" fill="var(--blue)"/><path d="M92 50h8M92 68h8M92 86h8M92 104h8" stroke="#fff" stroke-width="3"/></g></g>
+      <g class="toy" data-toy="swing"><title>Screwdriver</title><g class="hang" style="transform-origin:206px 24px"><rect x="196" y="24" width="20" height="50" rx="8" fill="var(--red)"/><path d="M203 74h6v58l3 8h-12l3-8z" fill="var(--steel)"/></g></g>
+    </g>
+
+    <!-- Geometry Dash bench -->
+    <a class="station" href="#geometry-dash" data-box="360 130 560 430"><title>Go to the Geometry Dash bench</title>
+      <ellipse cx="350" cy="566" rx="290" ry="13" fill="var(--shade)"/>
+      <path d="M104 424h26v138h-26zM566 424h26v138h-26z" fill="var(--wood2)"/><path d="M120 470h458v14H120z" fill="var(--wood2)"/>
+      <rect x="74" y="398" width="548" height="30" rx="5" fill="var(--wood)"/><rect x="74" y="420" width="548" height="8" rx="4" fill="var(--wood2)"/>
+      <path d="M338 376h64l12 22h-88z" fill="var(--ink)"/><rect x="208" y="182" width="324" height="196" rx="13" fill="var(--ink)"/><rect x="222" y="196" width="296" height="168" rx="4" fill="url(#sky)"/>
+      <g clip-path="url(#scr)"><circle cx="452" cy="240" r="24" fill="#ffc62e" opacity=".85"/>
+        <g class="scroll"><path d="M180 338l60-58 46 40 52-72 70 80 44-34 60 44 60-58 46 40 52-72 70 80 44-34 60 44z" fill="#5b2f6d"/></g>
+        <rect x="222" y="332" width="296" height="34" fill="#21152f"/><path d="M222 332h296" stroke="#ff8a5c" stroke-width="3"/>
+        <g class="track"><path d="M320 332l14-26 14 26zM348 332l14-26 14 26zM616 332l14-26 14 26zM644 332l14-26 14 26z" fill="#fff"/><path d="M420 304h84v28h-84zM716 304h84v28h-84z" fill="#2a1b3d" stroke="#ff8a5c" stroke-width="3"/></g>
+      </g>
+      <g><path d="M486 398l19-38 19 38z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round"/><path d="M526 398l19-38 19 38z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round"/></g>
+      <g transform="translate(94 336)"><path d="M0 0h62v62H0z" fill="var(--blue)"/><path d="M0 0h62v62z" fill="#fff" opacity=".14"/><path d="M9 9h44v44H9z" fill="none" stroke="#fff" stroke-width="4"/></g>
+    </a>
+    <g class="toy cube" data-toy="hop"><title>Make the cube jump</title><rect x="102" y="278" width="58" height="58" fill="transparent"/><g class="hopper"><rect x="104" y="284" width="52" height="52" rx="4" fill="var(--yellow)" stroke="var(--ink)" stroke-width="5"/><path d="M116 298h9v12h-9zM135 298h9v12h-9zM116 318h28v7h-28z" fill="var(--ink)"/></g></g>
+
+    <!-- chess bench -->
+    <a class="station" href="#chess" data-box="1040 130 480 430"><title>Go to the chess bench</title>
+      <ellipse cx="1000" cy="566" rx="210" ry="13" fill="var(--shade)"/>
+      <path d="M978 430h44v96h-44z" fill="var(--wood2)"/><path d="M900 562c6-32 50-42 100-42s94 10 100 42z" fill="var(--wood2)"/>
+      <path d="M850 372h300l66 58H784z" fill="var(--wood)"/><path d="M784 430h432v18H784z" fill="var(--wood2)"/>
+      <g id="persp"></g><g id="men"></g>
+    </a>
+    <g class="toy" data-toy="hop" transform="translate(1146 348)"><title>Make the knight hop</title><rect width="66" height="78" fill="transparent"/><g class="hopper"><svg width="72" height="72" viewBox="0 0 45 45" class="pc w" id="knight"></svg></g></g>
+    <path class="beam" d="M952 176h96l130 262H822z" fill="url(#beam)"/>
+    <g class="toy" id="lamp" role="button" tabindex="0" aria-label="Turn the workshop light on or off"><title>Turn the light on or off</title>
+      <path d="M1000 0v128" stroke="var(--ink)" stroke-width="5"/><path d="M1000 120c42 0 62 28 66 58H934c4-30 24-58 66-58z" fill="var(--red)"/><path d="M1000 120c42 0 62 28 66 58h-34c-2-30-14-50-32-58z" fill="#000" opacity=".16"/><path d="M976 178h48c0 13-10 22-24 22s-24-9-24-22z" fill="var(--bulb)"/></g>
+
+</g>
+<g transform="translate(46 0)">
+    <!-- 3D printing shelf -->
+    <a class="station" href="#prints" data-box="1200 40 400 240"><title>Go to the 3D prints</title>
+      <rect x="1290" y="60" width="262" height="150" fill="transparent"/><rect x="1290" y="196" width="262" height="15" rx="4" fill="var(--wood)"/><path d="M1318 211v28l-14-28zM1524 211v28l14-28z" fill="var(--wood2)"/>
+      <g transform="translate(1310 112)"><path d="M0 0h84v84H0z" fill="none" stroke="var(--ink)" stroke-width="7"/><path d="M0 26h84" stroke="var(--ink)" stroke-width="6"/><path d="M34 16h20v20l-10 12-10-12z" fill="var(--red)"/><path d="M14 74h56v8H14z" fill="var(--steel)"/></g>
+      <circle cx="1484" cy="146" r="50" fill="var(--paper)"/><g fill="none" stroke="var(--red)" stroke-width="7"><path d="M1484 104a42 42 0 1 1-40 30M1484 122a24 24 0 1 0 22 14"/><path d="M1484 104v18"/></g><circle cx="1484" cy="146" r="8" fill="var(--blue)"/>
+      <text x="1352" y="92" text-anchor="middle">3D prints</text></a>
+
+</g>
+  </svg>
+  </div>
+</header>
+
+<main>
+<section class="view eng" id="engineering" aria-label="Engineering">
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Engineering</h2></div>
+  <div class="pane work" data-pane="what">
+    <div class="top"><h3>Software for designing chips</h3><p>By day I work in EDA, the software that chips are designed and tested with. I architect and build whole workflows, where each tool feeds the next, and I lead a software team. This is the shape of one.</p></div>
+    <ol id="flow">
+      <li data-s="0"><b>Language</b><p>What to test, written as rules.</p><pre id="f-code"></pre></li>
+      <li data-s="1"><b>Reader</b><p>A tool that understands it.</p><pre id="f-tree"></pre><strong id="f-reads"></strong></li>
+      <li data-s="2"><b>Solver</b><p>A tool that finds valid tests.</p><div class="dots" id="f-tests" aria-hidden="true"></div><strong id="f-solves"></strong></li>
+      <li data-s="3"><b>Runner</b><p>A tool that runs them.</p><div class="dots" id="f-runs" aria-hidden="true"></div><strong id="f-count"></strong></li>
+      <li data-s="4" class="got"><div><b>Coverage</b><div class="dots" id="f-cover" aria-hidden="true"></div><strong id="f-covers"></strong></div><div><b>Traces</b><svg id="f-wave" viewBox="0 0 110 36" preserveAspectRatio="none" aria-hidden="true"></svg><strong id="f-traces"></strong></div><div><b>Failures</b><strong id="f-fails"></strong></div></li>
+    </ol>
+    <div class="bar"><button type="button" class="main" id="flowrun">Run it again</button><p class="small">A made-up example with a planted bug. Nothing here is from work.</p></div>
+  </div>
+</section>
+<section class="view gd" id="geometry-dash" aria-label="Geometry Dash">
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Geometry Dash</h2><div class="seg tabs" role="group" aria-label="Geometry Dash"><button type="button" data-tab="what" aria-pressed="true">What is this?</button><button type="button" data-tab="build" aria-pressed="false">The solver</button><button type="button" data-tab="made" aria-pressed="false">Made with it</button></div></div>
+  <div class="pane open" data-pane="what">
+    <div class="pic"><canvas id="route" width="960" height="600" role="img" aria-label="A level with the route the solver found drawn through it, and how long you have for each jump"></canvas></div>
+    <div class="ctl"><h3>A workbench for an AI copilot</h3><p>Geometry Dash is a game where a cube runs on its own and you time the jumps. Players build most of its levels.</p><p>An AI can write a small game from one prompt. It still doesn’t know how this one moves, or how its levels are built. <b>GDWorkbench</b> is the tools and knowledge I made for that, so an AI can help you solve levels and build them.</p><ul class="does"><li><b>Solver</b>, looks for a route and times its jumps</li><li><b>Difficulty</b>, shows which parts are hard and why</li><li><b>Taste</b>, not amazing yet, so a person still guides it</li></ul>
+      <div class="bar"><a class="go" href="#geometry-dash/build">Try the solver</a><a class="step" href="https://evgiz0r.github.io/GDWorkbench/" target="_blank" rel="noopener">Open GDWorkbench <span aria-hidden="true">↗</span></a></div><p class="small">Not affiliated with RobTop Games.</p></div>
+  </div>
+  <div class="pane build" data-pane="build" hidden>
+    <div class="bar"><div class="seg" id="tools" role="group" aria-label="Drawing tool"><button type="button" data-t="b" aria-pressed="true">Block</button><button type="button" data-t="s" aria-pressed="false">Spike</button><button type="button" data-t="x" aria-pressed="false">Erase</button></div>
+    <div class="seg" id="presets" role="group" aria-label="Example levels"></div></div>
+    <div class="strip" id="stripbox"><canvas id="strip" role="img" aria-label="Level strip. Click squares to draw."></canvas></div>
+    <div class="bar"><button type="button" id="watch" class="main">Watch the route</button><p id="verdict" role="status"></p></div>
+    <div class="bar looks"><div class="seg" id="looks" role="group" aria-label="Decoration"></div><button type="button" id="boxes" aria-pressed="false">Show hitboxes</button></div>
+    <p class="small" id="boxkey" hidden>Red kills you. Blue is solid. The small blue square in the cube is what dies on a block.</p>
+    <p class="small" id="routekey">Draw on the strip and the solver looks for a route. Each dot is a jump, with how long you’d have to press.</p>
+  </div>
+  <div class="pane made" data-pane="made" hidden>
+    <ul class="levels">
+    <li><video src="levels/rainbow.mp4" poster="levels/rainbow.jpg" muted loop playsinline preload="none" aria-label="A few seconds of Rainbow Road"></video><b>Rainbow Road</b><span>Run around planets, one colour each. <span class="id">ID 154040748</span></span></li>
+    <li><video src="levels/snow.mp4" poster="levels/snow.jpg" muted loop playsinline preload="none" aria-label="A few seconds of Snow Games"></video><b>Snow Games</b><span>A ski run down a 3D slope. <span class="id">ID 153471009</span></span></li>
+    <li><video src="levels/cat_tv.mp4" poster="levels/cat_tv.jpg" muted loop playsinline preload="none" aria-label="A few seconds of HouseAdventure"></video><b>HouseAdventure</b><span>A cat, a table and a TV you fly into. <span class="id">ID 153374442</span></span></li>
+    <li><video src="levels/highscore.mp4" poster="levels/highscore.jpg" muted loop playsinline preload="none" aria-label="A few seconds of BoringAuto"></video><b>BoringAuto</b><span>Plays itself, with pong and tetris on the way. <span class="id">ID 153319802</span></span></li>
+  </ul>
+    <div class="bar"><a class="go" href="https://evgiz0r.github.io/GDWorkbench/" target="_blank" rel="noopener">Open GDWorkbench <span aria-hidden="true">↗</span></a><p>You can find each level in the game by its ID.</p></div>
+  </div>
+</section>
+<section class="view chess" id="chess" aria-label="Chess problems">
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Chess problems</h2><div class="seg tabs" role="group" aria-label="Chess problems"><button type="button" data-tab="what" aria-pressed="true">What is this?</button><button type="button" data-tab="tools" aria-pressed="false">The tools</button><button type="button" data-tab="numbers" aria-pressed="false">Numbers</button></div></div>
+  <div class="pane open" data-pane="what">
+    <div class="pic"><div class="board"><svg id="demo" viewBox="0 0 360 360" role="img" aria-label="A small chess problem"></svg></div></div>
+    <div class="ctl"><h3>A workbench for inventing chess puzzles</h3><p>In a chess problem, White forces checkmate in two moves, and only one first move may work. Someone has to invent it. That’s called composing, and I’m an International Master at it.</p><p>An AI knows chess, but it misreads the board, calls broken puzzles correct and can’t tell a good one from a dull one. So I made a workbench for it: tools for those gaps, and the knowledge written down. With it, an AI can solve, check, suggest and work alongside a composer.</p>
+      <p class="say" id="demosay" role="status"></p>
+      <div class="bar"><a class="go" href="#chess/tools">Try the tools</a><button type="button" id="demoplay"></button></div></div>
+  </div>
+  <div class="pane chart" data-pane="tools" hidden>
+    <ol id="film" aria-label="The tools"></ol>
+    <ol id="chart"></ol>
+    <a class="step" id="prev"></a><a class="step go" id="next"></a>
+  </div>
+  <div class="pane numbers" data-pane="numbers" hidden>
+    <div><p>The search tries every way of adding pieces, and that grows fast. Times are for one processor core at 40,000 positions a second, my search’s best speed.</p>
+    <table><thead><tr><th scope="col">Pieces added</th><th scope="col">Positions</th><th scope="col">Time</th></tr></thead><tbody>
+      <tr><td>1</td><td>398</td><td>an instant</td></tr>
+      <tr><td>2</td><td>77,688</td><td>2 seconds</td></tr>
+      <tr><td>3</td><td>9.9 million</td><td>4 minutes</td></tr>
+      <tr><td>4</td><td>930 million</td><td>6½ hours</td></tr>
+      <tr><td>5</td><td>68 billion</td><td>20 days</td></tr>
+      <tr><td>6</td><td>4.1 trillion</td><td>3 years</td></tr>
+    </tbody></table></div>
+    <dl>
+      <div><dt>8,202</dt><dd>published problems it can compare with.</dd></div>
+      <div><dt>872</dt><dd>lessons in its notebook.</dd></div>
+      <div><dt>750 million</dt><dd>positions tried this month for one idea.</dd></div>
+      <div><dt>10 million</dt><dd>searched blind, and nothing found. From the right idea, it took minutes.</dd></div>
+    </dl>
+  </div>
+</section>
+<section class="view prints" id="prints" aria-label="3D prints">
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>3D prints</h2><div class="seg tabs" id="ptabs" role="group" aria-label="Choose a piece"><button type="button" data-tab="what" aria-pressed="true">All<i> four</i></button><button type="button" data-tab="square" aria-pressed="false">Square<i> maze</i></button><button type="button" data-tab="westworld" aria-pressed="false">Westworld<i> maze</i></button><button type="button" data-tab="marbles" aria-pressed="false">Marble<i> calculator</i></button><button type="button" data-tab="coaster" aria-pressed="false"><i>Gear </i>coaster</button></div></div>
+  <div class="pane shelf" data-pane="what">
+    <div><h3>Printed things that do something</h3><p>I like designing shapes that work as a puzzle or a machine, then printing them. I drew the mazes and the calculator in Fusion before the AI era, and made the coaster with AI. Pick one and watch what it does.</p></div>
+    <ul>
+      <li><a href="#prints/square"><img src="prints/square.jpg" alt=""><b>Square maze</b><span>Slide a two-pinned piece to the top.</span></a></li>
+      <li><a href="#prints/westworld"><img src="prints/westworld.jpg" alt=""><b>Westworld maze</b><span>Reach the logo in the middle.</span></a></li>
+      <li><a href="#prints/marbles"><img src="prints/marbles.jpg" alt=""><b>Marble calculator</b><span>Drop marbles in and it counts them.</span></a></li>
+      <li><a href="#prints/coaster"><img src="prints/coaster.jpg" alt=""><b>Gear coaster</b><span>A car that flaps a bird’s wings.</span></a></li>
+    </ul>
+  </div>
+  <div class="pane p" data-pane="p" hidden>
+    <div class="fit"><div class="stage" id="pstage" data-mix="photo"><canvas id="pcanvas" aria-label="3D view. Drag to turn it."></canvas><img id="pphoto" src="prints/square.jpg" width="1200" height="675" alt=""><p id="pmsg" role="status">Loading the 3D view</p><span class="tag l">My photo</span><span class="tag r" id="ptag">In 3D</span></div></div>
+    <div class="side">
+      <p id="ptext"></p>
+      <p id="pcount" aria-live="off"></p>
+      <div class="seg" id="proutes" role="group" aria-label="Choose a route"></div>
+      <div class="bar"><button type="button" id="pplay" class="main">Play</button><input type="range" id="prange" min="0" max="1000" value="0" aria-label="Move through the run"></div>
+      <div class="seg" id="pmix" role="group" aria-label="Choose a view"></div>
+      <p id="plink"><a href="https://www.thingiverse.com/thing:3920312">Print it from Thingiverse</a></p>
+    </div>
+  </div>
+</section>
+</main>
+<script src="pieces.js"></script><script type="module" src="prints-bench.js"></script><script src="mate2.js"></script><script src="chess-chart.js"></script>
+<script src="gdw/objects_extra.js"></script><script src="gdw/objects_gd22.js"></script><script src="gdw/objects.js"></script><script src="gdw/dual.js"></script><script src="gdw/physics.js"></script>
+<script src="level.js"></script><script src="looks.js"></script><script src="level-bench.js"></script><script src="route.js"></script><script src="flow.js"></script><script src="room.js"></script>
+</body></html>
