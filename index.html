@@ -16,7 +16,7 @@
     <img class="portrait" src="evgeni.jpg" width="480" height="600" alt="Evgeni Bourd">
     <div><h1>Evgeni Bourd</h1>
     <p class="lead">I build and manage AI systems that do things.</p><p>I’m a software engineer and architect. This is my workshop, with what I’ve made on the benches. Pick one, or poke at what’s lying around.</p></div>
-    <nav aria-label="Benches"><a href="#engineering">Engineering</a><a href="#geometry-dash">Geometry Dash</a><a href="#chess">Chess problems</a><a href="#prints">3D prints</a><a class="out" href="https://github.com/evgiz0r">GitHub</a><a class="out" href="https://www.youtube.com/@evgiz0r">YouTube</a><button type="button" class="out" id="discord" title="Copy my Discord name" aria-live="polite">Discord: genossan</button></nav>
+    <nav aria-label="Benches"><a href="#engineering">Engineering</a><a href="#geometry-dash">Geometry Dash</a><a href="#chess">Chess problems</a><a href="#prints">3D prints</a><a class="out" href="https://github.com/evgiz0r">GitHub</a><a class="out" href="https://www.youtube.com/@evgiz0r">YouTube</a><a class="out" href="#comment" data-comment-home hidden>Leave a comment</a><button type="button" class="out" id="discord" title="Copy my Discord name" aria-live="polite">Discord: genossan</button></nav>
   </div>
   <div class="scenebox" id="scenebox" tabindex="-1">
   <svg id="scene" viewBox="0 0 1600 640" preserveAspectRatio="xMidYMax meet" role="group" aria-label="A drawn workshop with an engineering cabinet, a Geometry Dash bench, a chess bench and a shelf of 3D prints">
@@ -197,8 +197,12 @@
     </div>
   </div>
 </section>
+<section class="view" id="comment" aria-label="Leave a comment" data-comment-home hidden>
+  <div class="vhead"><a class="back" href="#room">Workshop</a><h2>Leave a comment</h2></div>
+  <div class="pane" data-pane="what" style="overflow:auto;padding:4px"><div data-comment-box="personal"></div></div>
+</section>
 </main>
 <script src="pieces.js"></script><script type="module" src="prints-bench.js"></script><script src="mate2.js"></script><script src="chess-chart.js"></script>
 <script src="gdw/objects_extra.js"></script><script src="gdw/objects_gd22.js"></script><script src="gdw/objects.js"></script><script src="gdw/dual.js"></script><script src="gdw/physics.js"></script>
-<script src="level.js"></script><script src="looks.js"></script><script src="level-bench.js"></script><script src="route.js"></script><script src="flow.js"></script><script src="room.js"></script>
+<script src="level.js"></script><script src="looks.js"></script><script src="level-bench.js"></script><script src="route.js"></script><script src="flow.js"></script><script src="room.js"></script><script src="/GDWorkbench/comment-box.js" defer></script>
 </body></html>

@@ -13,3 +13,8 @@ are. Look here first, then in the repository named:
 
 How Evgeni works: look things up instead of asking, put content in an artifact and keep the chat short, and treat a note
 on one thing as a rule for everything like it. This repository's own rules win where they differ.
+
+## Leave a comment
+
+The `#comment` view uses the box shared with GDWorkbench: `/GDWorkbench/comment-box.js`. It stays hidden until that file has its address.
+How it works, its limits and how comments are handled: `comments/README.md` in the GDWorkbench repository.
