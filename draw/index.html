@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SimpleDraw</title>
+<meta name="description" content="A drawing game for two. Each of you draws half of a picture without seeing the other half, then it opens up.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'><path fill='%23ff6b4a' d='M0 0h1v2H0z'/><path fill='%231f5fbf' d='M1 0h1v2H1z'/></svg>">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--left:#ff6b4a;--right:#1f5fbf;--ink:#1b1b1f;--paper:#fffdf6;--sun:#ffd23c}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;font:500 17px/1.35 "Baloo 2","Trebuchet MS",sans-serif;color:var(--ink);background:linear-gradient(90deg,var(--left) 50%,var(--right) 50%) fixed;overflow-x:hidden}
+button,input{font:inherit;color:inherit}
+button{min-height:46px;padding:6px 20px;border:3px solid var(--ink);border-radius:14px;background:var(--paper);font-weight:700;cursor:pointer;box-shadow:0 4px 0 var(--ink)}
+button:active{transform:translateY(3px);box-shadow:0 1px 0 var(--ink)}
+button:disabled{opacity:.45;cursor:default}
+button.main{background:var(--sun)}
+:focus-visible{outline:4px solid var(--sun);outline-offset:2px}
+
+/* start and waiting screens */
+.card{width:min(560px,calc(100% - 32px));margin:0 auto;padding:max(16px,4vh) 0 32px;text-align:center}
+.card>div{background:var(--paper);border:3px solid var(--ink);border-radius:22px;padding:20px 22px 24px;margin-top:-14px;position:relative}
+.card svg{display:block;width:100%;max-height:44vh}
+h1{margin:0;font-size:clamp(38px,9vw,52px);font-weight:800;line-height:1.05}
+p{margin:8px auto 16px;max-width:42ch}
+form{display:flex;gap:10px;justify-content:center;margin-top:18px}
+input{width:130px;min-height:46px;border:3px solid var(--ink);border-radius:14px;background:#fff;text-align:center;text-transform:uppercase;letter-spacing:.12em;font-weight:700}
+#code{font-size:60px;font-weight:800;letter-spacing:.12em;line-height:1.1;margin-right:-.12em}
+.row{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+
+/* the game */
+#game{height:100vh;height:100dvh;display:flex;flex-direction:column;gap:10px;padding:10px 12px 14px}
+#top{display:flex;justify-content:center}
+#say{background:var(--paper);border:3px solid var(--ink);border-radius:14px;padding:4px 18px;text-align:center;font-weight:700;font-size:19px}
+#say small{display:block;font-weight:500;font-size:15px}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+#sheet{display:flex;border:3px solid var(--ink);border-radius:6px;overflow:hidden;background:var(--paper);box-shadow:0 8px 0 #0004;flex:none}
+.half{position:relative;overflow:hidden;flex:none}
+canvas{display:block;height:100%;touch-action:none}
+.mine.live canvas{cursor:crosshair}
+.half+.half{border-left:2px dashed #0003}
+.open .half+.half{border-left:0}
+.cover{position:absolute;inset:0;display:grid;place-items:center;color:#fff;text-align:center;font-weight:700;font-size:20px;padding:8px;transition:transform 1.3s cubic-bezier(.7,0,.2,1)}
+.half.l .cover{background:repeating-linear-gradient(90deg,#e4512f 0 14px,#c93f20 14px 28px);transform-origin:left}
+.half.r .cover{background:repeating-linear-gradient(90deg,#2f74da 0 14px,#17509f 14px 28px);transform-origin:right}
+.cover span{background:var(--ink);border-radius:10px;padding:4px 12px}
+.open .cover{transform:scaleX(0)}
+.narrow:not(.open) .theirs .cover span{writing-mode:vertical-rl;padding:12px 2px;font-size:15px;background:none}
+#tools{display:flex;flex-wrap:wrap;gap:8px 14px;justify-content:center;align-items:center}
+.set{display:flex;gap:6px;background:var(--paper);border:3px solid var(--ink);border-radius:16px;padding:5px 8px;flex-wrap:wrap;justify-content:center}
+.set button{width:36px;height:36px;min-height:0;padding:0;border:2px solid #0003;border-radius:50%;box-shadow:none;display:grid;place-items:center;background:none}
+.set button[aria-pressed=true]{outline:3px solid var(--ink);outline-offset:1px}
+.set button i{display:block;border-radius:50%;background:var(--ink)}
+.set svg{width:22px;height:22px;fill:none;stroke:var(--ink);stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--ink);color:#fff;border-radius:12px;padding:8px 18px;max-width:90vw;text-align:center;z-index:5}
+@media(max-width:480px){#colors{flex-wrap:nowrap;width:100%}#colors button{flex:1 1 0}.set{gap:5px;padding:4px 6px}.set button{width:29px;height:34px;border-radius:12px}#say{font-size:17px}}
+@media(prefers-reduced-motion:reduce){.cover{transition:none}}
+</style>
+</head>
+<body>
+
+<main id="home" class="card" hidden>
+  <svg viewBox="0 0 520 300" role="img" aria-label="A creature that is half cat, half robot">
+    <rect x="60" y="22" width="400" height="290" rx="6" fill="#fffdf6" stroke="#1b1b1f" stroke-width="4"/>
+    <g fill="none" stroke="#1b1b1f" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+      <path fill="#f58a1f" d="M260 104q-28-8-52 4L160 58l-6 84q-34 118 106 118z"/>
+      <path d="M172 92l4 30M182 176l-68-12M182 196l-70 8M186 216l-60 26"/>
+      <path fill="#fff" d="M196 156q20-24 40 0-20 24-40 0z"/><path fill="#1b1b1f" d="M216 150v12"/>
+      <path fill="#f07fae" d="M260 186h-18l18 18z"/><path d="M260 204q-6 26-36 18"/>
+      <path fill="#9ac7e8" d="M260 92h108v168H260z"/>
+      <path d="M330 92V56"/><circle cx="330" cy="48" r="10" fill="#e23d2e"/>
+      <rect x="288" y="130" width="48" height="44" fill="#ffcc22"/><circle cx="312" cy="152" r="7" fill="#1b1b1f"/>
+      <path fill="#fff" d="M260 206h76v26h-76M286 206v26M310 206v26"/>
+      <path fill="#9aa0a8" d="M368 150h22v46h-22"/>
+    </g>
+    <path d="M260 24v274" stroke="#1b1b1f" stroke-width="3" stroke-dasharray="9 9" opacity=".45"/>
+  </svg>
+  <div>
+    <h1 class="title">SimpleDraw</h1>
+    <p>Two of you draw one picture, half each. You can't see the other half until you both finish.</p>
+    <button class="main" id="create">Start a game</button>
+    <form id="join"><input id="joincode" maxlength="4" placeholder="CODE" aria-label="Game code" autocomplete="off"><button>Join</button></form>
+  </div>
+</main>
+
+<main id="wait" class="card" hidden>
+  <div style="margin-top:12vh">
+    <p id="waitmsg"></p>
+    <div id="code"></div>
+    <p id="waitsub"></p>
+    <div class="row"><button class="main" id="copy">Copy link</button><button id="leave">Leave</button></div>
+  </div>
+</main>
+
+<main id="game" hidden>
+  <div id="top"><div id="say" aria-live="polite"></div></div>
+  <div id="stage"><div id="sheet">
+    <div class="half l"><canvas width="1000" height="1400"></canvas><div class="cover"><span></span></div></div>
+    <div class="half r"><canvas width="1000" height="1400"></canvas><div class="cover"><span></span></div></div>
+  </div></div>
+  <div id="tools">
+    <div class="set" id="colors"></div>
+    <div class="set" id="brushes"></div>
+    <div class="set">
+      <button id="undo" aria-label="Undo" title="Undo"><svg viewBox="0 0 24 24"><path d="M9 5L4 10l5 5M4 10h10a6 6 0 010 12h-3"/></svg></button>
+      <button id="clear" aria-label="Clear my side" title="Clear my side"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/></svg></button>
+    </div>
+    <button class="main" id="done">I'm finished</button>
+  </div>
+  <div class="row" id="after"><button class="main" id="again">Draw another</button><button id="save">Save picture</button><button id="quit">Leave</button></div>
+</main>
+<div id="toast" role="status" hidden></div>
+
+<script src="peerjs.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const W = 500, H = 700, PAPER = '#fffdf6', KEY = 'simpledraw';
+const LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ';
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const newId = n => Array.from({length: n}, () => pick([...LETTERS])).join('');
+
+let cfg = {title: 'SimpleDraw', showWord: false, words: [], colors: ['#1b1b1f'], brushes: [6]};
+/* Everything a round needs. It is saved on every change, so a reload (an update, or a slip) loses nothing. */
+let S = null;
+let color = null, brush = 1, stroke = null;
+let peer = null, conn = null, heard = 0, linkTimer = 0;
+
+/* ---------- saved state ---------- */
+const save = () => { try { S ? sessionStorage.setItem(KEY, JSON.stringify(S)) : sessionStorage.removeItem(KEY); } catch {} };
+const load = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch { return null; } };
+const fresh = (code, host) => ({code, host, me: newId(12), met: false, round: 0, word: '', strokes: [], done: false, theirs: null, theyDone: false});
+const newRound = (round, word) => { stroke = null; Object.assign(S, {round, word, strokes: [], done: false, theirs: null, theyDone: false}); };
+/* The two players swap sides every round. */
+const mySide = () => (S.host === (S.round % 2 === 1)) ? 0 : 1;
+const opened = () => !!(S && S.done && S.theirs);
+
+/* ---------- drawing ---------- */
+const canvases = [...document.querySelectorAll('canvas')];
+const halves = [...document.querySelectorAll('.half')];
+function drawStroke(g, s) {
+  if (s.clear) { g.fillStyle = PAPER; g.fillRect(0, 0, W, H); return; }
+  const p = s.p; if (p.length < 2) return;
+  g.strokeStyle = g.fillStyle = s.c || PAPER; g.lineWidth = s.w; g.lineCap = g.lineJoin = 'round';
+  g.beginPath();
+  if (p.length === 2) { g.arc(p[0], p[1], s.w / 2, 0, 7); g.fill(); return; }
+  g.moveTo(p[0], p[1]);
+  for (let i = 2; i < p.length - 2; i += 2) g.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
+  g.lineTo(p[p.length - 2], p[p.length - 1]);
+  g.stroke();
+}
+function paint(canvas, strokes) {
+  const g = canvas.getContext('2d');
+  g.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+  drawStroke(g, {clear: true});
+  for (const s of strokes || []) drawStroke(g, s);
+}
+const canDraw = () => S && S.met && !S.done;
+function at(canvas, e) {
+  const r = canvas.getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) / r.width * W), Math.round((e.clientY - r.top) / r.height * H)];
+}
+let frame = 0;
+const repaintMine = () => { frame ||= requestAnimationFrame(() => { frame = 0; if (S) paint(canvases[mySide()], stroke ? [...S.strokes, stroke] : S.strokes); }); };
+canvases.forEach((c, i) => {
+  c.addEventListener('pointerdown', e => {
+    if (!canDraw() || i !== mySide() || stroke || e.button) return;
+    e.preventDefault(); c.setPointerCapture(e.pointerId);
+    stroke = {c: color, w: cfg.brushes[brush] || cfg.brushes[0], p: at(c, e), id: e.pointerId};
+    repaintMine();
+  });
+  c.addEventListener('pointermove', e => {
+    if (!stroke || e.pointerId !== stroke.id) return;
+    const evs = e.getCoalescedEvents?.() || [];
+    for (const q of evs.length ? evs : [e]) {
+      const [x, y] = at(c, q), p = stroke.p;
+      if (Math.hypot(x - p[p.length - 2], y - p[p.length - 1]) >= 2) p.push(x, y);
+    }
+    repaintMine();
+  });
+  const end = e => { if (stroke && e.pointerId === stroke.id) finishStroke(); };
+  c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+});
+function finishStroke() {
+  if (!stroke) return;
+  const {c, w, p} = stroke; stroke = null;
+  S.strokes.push({c, w, p}); save(); repaintMine(); buttons();
+}
+/* What arrives from the other browser is checked before it is used. */
+function clean(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 20000).map(s => {
+    if (s && s.clear) return {clear: true};
+    if (!s || !Array.isArray(s.p)) return null;
+    return {c: /^#[0-9a-f]{6}$/i.test(s.c) ? s.c : null, w: Math.min(200, Math.max(1, +s.w || 5)), p: s.p.map(n => +n || 0)};
+  }).filter(Boolean);
+}
+
+/* ---------- connection: the two browsers talk directly, PeerJS only introduces them ---------- */
+const peerName = code => 'simpledraw-evgiz-' + code.toLowerCase();
+const send = m => { if (conn && conn.open) conn.send(m); };
+const linked = () => !!(conn && conn.open);
+const tellState = () => send({t: 'state', round: S.round, word: S.word, done: S.done, title: cfg.title});
+/* The drawing itself leaves this browser only when both players are finished. */
+const maybeSendArt = () => { if (S.done && S.theyDone) send({t: 'art', round: S.round, strokes: S.strokes}); };
+
+function onMessage(m) {
+  if (!S || !m || typeof m !== 'object') return;
+  heard = Date.now();
+  if (m.t === 'full') { leave('That game already has two players.'); return; }
+  if (m.t === 'state') {
+    const round = m.round | 0;
+    if (!S.host && round !== S.round) newRound(round, String(m.word || '').slice(0, 80));
+    if (round === S.round) S.theyDone = !!m.done;
+    S.met = true; maybeSendArt();
+  } else if (m.t === 'art' && (m.round | 0) === S.round && S.done) {
+    if (!S.theirs) S.theirs = clean(m.strokes);
+  } else if (m.t === 'again' && S.host && (m.round | 0) === S.round && opened()) nextRound();
+  else if (m.t === 'bye') { leave('The other player left.'); return; }
+  else return;
+  save(); render();
+}
+function useConn(c) {
+  if (conn && conn !== c) { const old = conn; conn = null; old.close(); }
+  conn = c; heard = Date.now();
+  c.on('data', m => { if (c === conn) onMessage(m); });
+  c.on('close', () => { if (c === conn) { conn = null; render(); } });
+  c.on('error', () => {});
+  const hi = () => { if (c !== conn) return; heard = Date.now(); if (S.host) { S.met = true; save(); } tellState(); render(); };
+  c.open ? hi() : c.on('open', hi);
+}
+let guestToken = null;
+function startPeer() {
+  if (peer) { const p = peer; peer = null; p.destroy(); }
+  const p = S.host ? new Peer(peerName(S.code), cfg.peerServer || {}) : new Peer(cfg.peerServer || {});
+  peer = p;
+  p.on('open', () => { if (p === peer && !S.host) dial(); });
+  p.on('connection', c => {
+    if (p !== peer) return;
+    const token = c.metadata && c.metadata.me;
+    if (linked() && token !== guestToken) { c.on('open', () => { c.send({t: 'full'}); setTimeout(() => c.close(), 800); }); return; }
+    guestToken = token; useConn(c);
+  });
+  p.on('error', e => {
+    if (p !== peer) return;
+    if (e.type === 'peer-unavailable') { conn = null; S.missing = true; render(); return; }
+    console.warn('peer', e.type);
+    /* The name can stay taken for a moment after a reload, and networks drop: the loop below tries again. */
+    if (e.type === 'browser-incompatible') toast('This browser cannot connect to another player.');
+  });
+}
+function dial() {
+  if (!peer || peer.destroyed || peer.disconnected) return;
+  if (conn) { const old = conn; conn = null; old.close(); }
+  useConn(peer.connect(peerName(S.code), {reliable: true, metadata: {me: S.me}}));
+}
+/* Keeps the link alive and repairs it. */
+let ticks = 0;
+setInterval(() => {
+  if (!S) return;
+  ticks++;
+  if (linked()) { S.missing = false; send({t: 'ping'}); if (Date.now() - heard > 9000) { const c = conn; conn = null; c.close(); render(); } }
+  if (ticks % 3) return;
+  if (!peer || peer.destroyed) startPeer();
+  else if (peer.disconnected) { peer.id ? peer.reconnect() : startPeer(); }
+  else if (!S.host && !linked() && peer.open && (!conn || Date.now() - heard > 9000)) dial();
+}, 1500);
+addEventListener('pagehide', () => { if (conn) conn.close(); });
+
+/* ---------- rounds ---------- */
+function nextRound() {
+  const left = cfg.words.filter(w => w !== S.word);
+  newRound(S.round + 1, cfg.showWord && left.length ? pick(left) : '');
+  save(); tellState(); render();
+}
+function start(code, host) {
+  S = fresh(code, host);
+  if (host) nextRound();
+  save(); history.replaceState(null, '', '#' + code); startPeer(); render();
+}
+function leave(why) {
+  if (!why) send({t: 'bye'});
+  const p = peer; S = null; conn = null; peer = null; stroke = null; guestToken = null; save();
+  setTimeout(() => p && p.destroy(), 400);
+  history.replaceState(null, '', location.pathname); render(); if (why) toast(why);
+}
+
+/* ---------- screen ---------- */
+let toastTimer;
+function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 3500); }
+function buttons() { if (S) { $('undo').disabled = $('clear').disabled = !S.strokes.length; $('done').disabled = !S.strokes.length; } }
+function swatches() {
+  if (color !== null && !cfg.colors.includes(color) || color === null && !swatches.ran) color = cfg.colors[0];
+  swatches.ran = true;
+  if (!cfg.brushes[brush]) brush = 0;
+  const btn = (label, on, click) => { const b = document.createElement('button'); b.setAttribute('aria-label', label); b.title = label; b.setAttribute('aria-pressed', on); b.onclick = () => { click(); swatches(); }; return b; };
+  $('colors').replaceChildren(...cfg.colors.map(c => { const b = btn('Colour ' + c, c === color, () => color = c); b.style.background = c; return b; }),
+    (() => { const b = btn('Eraser', color === null, () => color = null); b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 20l-6-6L14 3l7 7-10 10zM8 9l7 7M9 20h11"/></svg>'; return b; })());
+  $('brushes').replaceChildren(...cfg.brushes.map((w, i) => { const b = btn('Brush size ' + w, i === brush, () => brush = i), d = document.createElement('i'), px = Math.min(26, 4 + w * .6); d.style.cssText = `width:${px}px;height:${px}px`; b.append(d); return b; }));
+}
+function layout() {
+  if (!S || $('game').hidden) return;
+  const box = $('stage').getBoundingClientRect(), aw = box.width - 8, ah = box.height - 16, open = opened();
+  /* On a phone your own half gets the room, and the covered half is a strip until the picture opens. */
+  const narrow = aw < ah * 1.2, strip = 34;
+  $('sheet').classList.toggle('narrow', narrow);
+  const wide = open || !narrow;
+  const h = Math.max(80, Math.min(ah, wide ? aw / 2 * H / W : (aw - strip) * H / W)), w = h * W / H;
+  halves.forEach((el, i) => { el.style.height = h + 'px'; el.style.width = (wide || i === mySide() ? w : strip) + 'px'; canvases[i].style.width = w + 'px'; });
+}
+function render() {
+  document.title = cfg.title; document.querySelectorAll('.title').forEach(e => e.textContent = cfg.title);
+  const playing = !!(S && S.met);
+  $('home').hidden = !!S; $('wait').hidden = !S || playing; $('game').hidden = !playing;
+  if (!S) return;
+  if (!playing) {
+    $('code').textContent = S.code;
+    $('waitmsg').textContent = S.host ? 'Send this link or code to the other player' : 'Joining game';
+    $('waitsub').textContent = S.host ? 'The game starts as soon as they open it. Keep this page open.' : S.missing ? 'Nobody is there yet. Check the code, or keep waiting.' : 'Connecting you now.';
+    $('copy').hidden = !S.host; return;
+  }
+  const open = opened(), me = mySide();
+  const lines = !linked() ? ['Reconnecting to the other player', 'Your drawing is safe, keep going']
+    : open ? [S.word ? 'You drew ' + S.word : 'Here is your picture', '']
+    : S.done ? ['You are finished', 'Waiting for the other player']
+    : [S.word ? 'Draw ' + S.word : 'Draw anything', 'You have the ' + (me ? 'right' : 'left') + ' half' + (S.theyDone ? '. They are finished!' : '')];
+  if (open && !linked()) { lines[0] = 'The other player is away'; lines[1] = 'You can still save the picture'; }
+  $('say').replaceChildren(lines[0], ...(lines[1] ? [Object.assign(document.createElement('small'), {textContent: lines[1]})] : []));
+  halves.forEach((el, i) => {
+    el.classList.toggle('mine', i === me); el.classList.toggle('theirs', i !== me); el.classList.toggle('live', !S.done);
+    const cover = el.querySelector('.cover'); cover.hidden = i === me; cover.firstChild.textContent = S.theyDone ? 'Finished!' : 'Hidden';
+  });
+  $('tools').hidden = S.done; $('after').hidden = !open; $('again').disabled = !linked();
+  paint(canvases[me], stroke ? [...S.strokes, stroke] : S.strokes); paint(canvases[1 - me], S.theirs);
+  layout(); buttons();
+  /* Lay the full picture out first, then slide the cover away. */
+  if (open) { void $('sheet').offsetWidth; $('sheet').classList.add('open'); } else $('sheet').classList.remove('open');
+}
+new ResizeObserver(layout).observe($('stage'));
+
+$('create').onclick = () => start(newId(4), true);
+$('join').onsubmit = e => { e.preventDefault(); const c = $('joincode').value.trim().toUpperCase(); /^[A-Z]{4}$/.test(c) ? start(c, false) : toast('The code is four letters.'); };
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText(location.href); toast('Link copied'); } catch { toast(location.href); } };
+$('leave').onclick = $('quit').onclick = () => leave();
+$('undo').onclick = () => { S.strokes.pop(); save(); repaintMine(); buttons(); };
+$('clear').onclick = () => { S.strokes.push({clear: true}); save(); repaintMine(); };
+$('done').onclick = () => { finishStroke(); S.done = true; save(); tellState(); maybeSendArt(); render(); };
+$('again').onclick = () => { S.host ? nextRound() : send({t: 'again', round: S.round}); };
+$('save').onclick = () => {
+  const c = document.createElement('canvas'); c.width = 2000; c.height = 1400;
+  canvases.forEach((k, i) => c.getContext('2d').drawImage(k, i * 1000, 0));
+  c.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'simpledraw.png'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); });
+};
+addEventListener('hashchange', () => { const c = location.hash.slice(1).toUpperCase(); if (/^[A-Z]{4}$/.test(c) && (!S || S.code !== c)) start(c, false); });
+
+/* ---------- live updates ----------
+   Every few seconds an open game looks at the published files.
+   settings.json changed: applied on the spot. index.html changed: the page reloads between strokes
+   and picks the round up where it was, drawing included. */
+let pageText = null, cfgText = null;
+const running = document.currentScript.textContent;
+const getText = async f => { const r = await fetch(f + '?t=' + Date.now(), {cache: 'no-store'}); if (!r.ok) throw 0; return r.text(); };
+async function checkSettings() {
+  try {
+    const t = await getText('settings.json'); if (t === cfgText) return;
+    const n = JSON.parse(t), first = cfgText === null; cfgText = t;
+    cfg = {...cfg, ...n,
+      colors: (n.colors || []).filter(c => /^#[0-9a-f]{6}$/i.test(c)), brushes: (n.brushes || []).filter(b => b > 0), words: (n.words || []).map(String)};
+    if (!cfg.colors.length) cfg.colors = ['#1b1b1f']; if (!cfg.brushes.length) cfg.brushes = [6];
+    swatches(); if (!first) { render(); toast('Game updated'); }
+  } catch { /* offline, or a typo in the file: keep the settings we have */ }
+}
+async function checkPage() {
+  try {
+    const t = await getText('index.html');
+    if (!t.includes('</html>') || stroke) return;
+    /* On the first look, a page the browser kept from an earlier visit counts as old too (tried once a minute at most). */
+    const old = pageText === null ? !t.includes(running) && Date.now() - (+sessionStorage.getItem(KEY + '-stale') || 0) > 60000 : t !== pageText;
+    if (pageText === null) { pageText = t; if (old) sessionStorage.setItem(KEY + '-stale', Date.now()); }
+    if (old) { save(); try { sessionStorage.setItem(KEY + '-updated', '1'); } catch {} location.reload(); }
+  } catch {}
+}
+setInterval(() => { if (!document.hidden) { checkSettings(); checkPage(); } }, 5000);
+
+(async () => {
+  await checkSettings(); if (!swatches.ran) swatches();
+  checkPage();
+  try { if (sessionStorage.getItem(KEY + '-updated')) { sessionStorage.removeItem(KEY + '-updated'); toast('Game updated'); } } catch {}
+  const code = location.hash.slice(1).toUpperCase(), old = load();
+  if (old && old.code && (!code || old.code === code)) { S = old; startPeer(); render(); }
+  else if (/^[A-Z]{4}$/.test(code)) start(code, false);
+  else render();
+})();
+}
+</script>
+</body>
+</html>
